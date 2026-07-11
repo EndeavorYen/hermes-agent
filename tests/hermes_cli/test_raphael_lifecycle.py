@@ -42,6 +42,12 @@ def test_install_is_idempotent_and_leaves_raphael_disabled(monkeypatch, tmp_path
     assert config["raphael"]["enabled"] is False
     assert config["raphael"]["default_conversation_mode_enabled"] is False
     assert config["raphael"]["mode"] == "advisor"
+    assert config["raphael"]["opportunity"] == {
+        "mode": "shadow",
+        "stale_after_seconds": 86400,
+        "cooldown_seconds": 3600,
+        "expiry_seconds": 86400,
+    }
 
 
 def test_enable_turns_on_public_raphael_injection_surfaces(monkeypatch, tmp_path):

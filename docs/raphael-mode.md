@@ -72,6 +72,15 @@ restart guarantee instead of presenting the process as service-managed.
 
 ## Operator Commands
 
+- `hermes raphael upgrade`: run the macOS Raphael Edition transaction through
+  compatibility, snapshot, activation, gateway restart, verification, commit,
+  and automatic rollback on failure.
+- `hermes raphael upgrade --check` / `--dry-run`: verify compatibility or the
+  full plan without changing runtime state.
+- `hermes raphael rollback`: restore the newest Raphael-owned snapshot and
+  restart the restored gateway.
+- `hermes raphael version`: show the Raphael, runtime API, state schema, and
+  Hermes compatibility contract.
 - `/raphael-status` or `hermes raphael status`: canonical mission, decision,
   proof, learning, and runtime snapshot.
 - `/raphael-doctor`: local setup checks.
@@ -90,3 +99,16 @@ uses `producer=production_replay`, current effective provider/model identity,
 focused tests, runtime smoke where wiring is live, and dual review when required
 by the release plan. Generated media, provider logs, private prompts, caches,
 and runtime ledgers stay local unless intentionally sanitized as fixtures.
+
+## Edition Intelligence Boundary
+
+Raphael Edition 1.0 records explicit strategy candidates and labels confidence
+as `heuristic`, `planner`, or `calibrated`. The current deterministic router is
+labelled heuristic; it is not presented as empirically calibrated. A local,
+privacy-safe outcome ledger supports later completion, correction, reopen,
+proof, latency, and cost evaluation.
+
+The Opportunity Engine is shadow-only in this release. It may record stale
+missions, resolved blockers, recurring failures, and runtime anomalies, but it
+has no executor or notifier surface. Cron mutation, tool installation, and
+public delivery remain disabled unless separately authorized.

@@ -41,3 +41,12 @@ Required blocked claim:
 
 Keep Grok, video, Slack/native delivery, full media, and general visual
 generation blocked unless fresh, separate evidence passes for each slice.
+
+## Raphael Edition Gate
+
+The upgrade/runtime-API/outcome/shadow-opportunity slice uses
+`scripts/raphael_edition_release_gate.py`. It fails closed unless transaction
+and rollback fault injection pass, runtime API v1/state schema v2 are
+compatible, outcome evidence is privacy-safe, Opportunity Engine remains
+shadow-only with zero executions and notifications, package/verification
+evidence passes, and both Codex and Grok reviews report zero blockers.

@@ -2134,6 +2134,12 @@ DEFAULT_CONFIG = {
         "cron_mutation_enabled": False,
         "memory_writes_enabled": False,
         "tool_install_enabled": False,
+        "opportunity": {
+            "mode": "shadow",
+            "stale_after_seconds": 86400,
+            "cooldown_seconds": 3600,
+            "expiry_seconds": 86400,
+        },
         "skill_trace": {
             "enabled": True,
             "max_summary_rows": 20,

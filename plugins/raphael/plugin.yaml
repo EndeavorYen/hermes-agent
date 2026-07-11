@@ -1,6 +1,6 @@
 name: raphael
-version: 0.3.0
-description: Raphael Sage King control layer with install, doctor, status, skill trace, and reversible enable/disable commands.
+version: 1.0.0
+description: Raphael Edition control layer with atomic upgrade, rollback, evidence-labelled decisions, shadow opportunities, and reversible lifecycle commands.
 author: local
 kind: standalone
 provides_commands:
