@@ -42,6 +42,8 @@ class UpgradeHost(Protocol):
         self, phase: str, manifest: "UpgradeManifest"
     ) -> Mapping[str, Any]: ...
 
+    def abort(self) -> None: ...
+
 
 @dataclass(frozen=True)
 class UpgradeManifest:
@@ -200,13 +202,21 @@ def _failed_phase_report(
     snapshot_complete: bool,
 ) -> UpgradeReport:
     if not snapshot_complete:
+        cleanup_error = ""
+        try:
+            host.abort()
+        except Exception as exc:
+            cleanup_error = f" Staging cleanup failed: {type(exc).__name__}."
         return UpgradeReport(
             status="blocked",
             raphael_version=manifest.raphael_version,
             phases=tuple(records),
             failure_class=f"{failed_phase}_failed",
             rollback_status="not_available",
-            next_action="Fix the pre-snapshot failure and retry; runtime was not activated.",
+            next_action=(
+                "Fix the pre-snapshot failure and retry; runtime was not activated."
+                + cleanup_error
+            ),
         )
     try:
         host.rollback(snapshot_id)

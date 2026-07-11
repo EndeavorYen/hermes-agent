@@ -141,3 +141,17 @@ def test_opportunity_health_excludes_expired_records():
     )
 
     assert health == {"mode": "shadow", "recorded": 1, "executed": 0, "notified": 0}
+
+
+def test_opportunity_redacts_macos_temp_paths_and_free_text_secrets():
+    from agent.raphael.opportunity import OpportunityPolicy, detect_opportunities
+
+    opportunity = detect_opportunities(
+        active_mission=None,
+        resolved_blockers=("read /var/folders/abc/file with sk-live-secret",),
+        recurring_failures={}, runtime_anomalies=(), prior_records=(),
+        policy=OpportunityPolicy(mode="shadow"), now=NOW,
+    )[0].to_dict()
+
+    assert "/var/folders" not in str(opportunity)
+    assert "sk-live-secret" not in str(opportunity)

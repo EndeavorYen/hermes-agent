@@ -365,7 +365,8 @@ def test_raphael_rollback_restores_latest_snapshot(
         payload_sha256="0" * 64,
     )
     host = LocalRaphaelUpgradeHost(
-        home, snapshot_id="upgrade-1", restart_gateway=lambda: None, smoke=lambda: None
+        home, snapshot_id="upgrade-1", restart_gateway=lambda: None,
+        smoke=lambda _old_pid: None,
     )
     host.run_phase("snapshot", manifest)
     _write_config(home, {"model": {"default": "broken"}})
@@ -373,7 +374,8 @@ def test_raphael_rollback_restores_latest_snapshot(
         "hermes_cli.raphael_upgrade_host._restart_launchd_gateway", lambda: None
     )
     monkeypatch.setattr(
-        "hermes_cli.raphael_upgrade_host._default_runtime_smoke", lambda: None
+        "hermes_cli.raphael_upgrade_host._default_runtime_smoke",
+        lambda _old_pid: None,
     )
 
     exit_code = raphael_command(Namespace(raphael_action="rollback"))
@@ -395,7 +397,8 @@ def test_raphael_upgrade_persists_privacy_safe_transaction_report(
         "hermes_cli.raphael_upgrade_host._restart_launchd_gateway", lambda: None
     )
     monkeypatch.setattr(
-        "hermes_cli.raphael_upgrade_host._default_runtime_smoke", lambda: None
+        "hermes_cli.raphael_upgrade_host._default_runtime_smoke",
+        lambda _old_pid: None,
     )
 
     exit_code = raphael_command(

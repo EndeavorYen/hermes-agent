@@ -16,7 +16,8 @@ SCHEMA_VERSION = "raphael.edition_release.v1"
 MAX_EVIDENCE_AGE = timedelta(hours=24)
 PUBLIC_CLAIM = "Raphael Edition release evidence passed for the reviewed commit."
 REQUIRED_ARTIFACTS = (
-    "package_install", "verification", "codex_review", "grok_review", "ci", "canary"
+    "upgrade", "runtime_api", "outcomes", "opportunity", "package_install",
+    "verification", "codex_review", "grok_review", "ci", "canary",
 )
 
 

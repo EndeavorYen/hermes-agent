@@ -14,7 +14,10 @@ from agent.raphael.state import get_raphael_state_dir, raphael_state_lock
 from utils import atomic_json_write
 
 _GOAL_STATUSES = frozenset({"active", "paused", "blocked", "completed"})
-_PRIVATE_PATH_RE = re.compile(r"(?:/Users|/private/tmp|/private/var|/tmp)/[^\s]+")
+_PRIVATE_PATH_RE = re.compile(r"(?:/Users|/private/tmp|/private/var|/var/folders|/tmp)/[^\s]+")
+_SECRET_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{3,}|xox[baprs]-[A-Za-z0-9_-]{3,}|gh[pousr]_[A-Za-z0-9_-]{3,})\b"
+)
 
 
 @dataclass(frozen=True)
@@ -320,12 +323,15 @@ def _ensure_utc(value: datetime) -> datetime:
 
 
 def _safe_key(value: Any) -> str:
-    text = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(value or "").strip()).strip("_")
+    sanitized = _sanitize_text(str(value or "").strip())
+    text = re.sub(r"[^a-zA-Z0-9_.-]+", "_", sanitized).strip("_")
     return text[:96] or "unknown"
 
 
 def _sanitize_text(value: str) -> str:
-    return _PRIVATE_PATH_RE.sub("[private-path]", str(value))[:240]
+    return _SECRET_RE.sub(
+        "[redacted]", _PRIVATE_PATH_RE.sub("[private-path]", str(value))
+    )[:240]
 
 
 def _non_negative_int(value: Any, default: int) -> int:

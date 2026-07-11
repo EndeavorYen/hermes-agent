@@ -30,6 +30,9 @@ class FakeHost:
             raise RuntimeError("rollback exploded")
         return {"status": "passed"}
 
+    def abort(self):
+        self.calls.append("abort")
+
 
 def _manifest(payload: bytes = b"raphael-edition"):
     from agent.raphael.upgrade import UpgradeManifest
@@ -162,6 +165,7 @@ def test_pre_snapshot_failure_does_not_attempt_rollback():
     assert report.failure_class == "preflight_failed"
     assert report.rollback_status == "not_available"
     assert not any(call.startswith("rollback:") for call in host.calls)
+    assert host.calls[-1] == "abort"
 
 
 def test_manifest_runtime_api_and_state_schema_are_checked_against_live_runtime():

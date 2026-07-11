@@ -23,7 +23,7 @@ class LocalRaphaelUpgradeHost:
         snapshot_id: str,
         payload: bytes = b"",
         restart_gateway: Callable[[], None] | None = None,
-        smoke: Callable[[], None] | None = None,
+        smoke: Callable[[int | None], None] | None = None,
     ):
         self.hermes_home = Path(hermes_home).expanduser().resolve()
         self.snapshot_id = _safe_snapshot_id(snapshot_id)
@@ -31,6 +31,7 @@ class LocalRaphaelUpgradeHost:
         self._restart_gateway = restart_gateway or _restart_launchd_gateway
         self._smoke = smoke or _default_runtime_smoke
         self._staging_dir: Path | None = None
+        self._pre_restart_pid: int | None = None
 
     @property
     def snapshot_dir(self) -> Path:
@@ -56,12 +57,13 @@ class LocalRaphaelUpgradeHost:
             result = enable_raphael_mode()
             if not result.enabled:
                 raise RuntimeError(result.message)
+            self._pre_restart_pid = _gateway_pid()
             self._restart_gateway()
         elif phase == "verify":
             result = raphael_setup_doctor()
             if not result.local_setup_ready:
                 raise RuntimeError(result.message)
-            self._smoke()
+            self._smoke(self._pre_restart_pid)
         elif phase == "commit":
             self._write_version_marker(manifest)
             self._cleanup_staging()
@@ -110,10 +112,14 @@ class LocalRaphaelUpgradeHost:
                     shutil.copytree(child, target)
                 else:
                     shutil.copy2(child, target)
+        previous_pid = _gateway_pid()
         self._restart_gateway()
-        self._smoke()
+        self._smoke(previous_pid)
         self._cleanup_staging()
         return {"status": "passed", "snapshot_id": self.snapshot_id}
+
+    def abort(self) -> None:
+        self._cleanup_staging()
 
     def _create_snapshot(self) -> None:
         if self.snapshot_dir.exists():
@@ -219,15 +225,22 @@ def _restart_launchd_gateway() -> None:
     launchd_restart()
 
 
-def _default_runtime_smoke() -> None:
+def _gateway_pid() -> int | None:
     from gateway.status import get_running_pid
 
+    return get_running_pid()
+
+
+def _default_runtime_smoke(previous_pid: int | None) -> None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        if get_running_pid() is not None:
+        current_pid = _gateway_pid()
+        if current_pid is not None and (
+            previous_pid is None or current_pid != previous_pid
+        ):
             return
         time.sleep(0.2)
-    raise RuntimeError("gateway process smoke failed after restart")
+    raise RuntimeError("new gateway process smoke failed after restart")
 
 
 __all__ = ["LocalRaphaelUpgradeHost"]

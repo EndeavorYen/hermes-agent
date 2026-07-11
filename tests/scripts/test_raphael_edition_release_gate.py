@@ -17,10 +17,20 @@ def _passing_evidence(tmp_path):
             "transaction_passed": True,
             "fault_injection_passed": True,
             "rollback_success_rate": 1.0,
+            "reviewed_head": HEAD,
         },
-        "runtime_api": {"compatible": True, "version": 1, "state_schema": 2},
-        "outcomes": {"privacy_safe": True, "confidence_sources_explicit": True},
-        "opportunity": {"mode": "shadow", "executed": 0, "notified": 0},
+        "runtime_api": {
+            "compatible": True, "version": 1, "state_schema": 2,
+            "reviewed_head": HEAD,
+        },
+        "outcomes": {
+            "privacy_safe": True, "confidence_sources_explicit": True,
+            "reviewed_head": HEAD,
+        },
+        "opportunity": {
+            "mode": "shadow", "executed": 0, "notified": 0,
+            "reviewed_head": HEAD,
+        },
         "package_install": {"success": True, "reviewed_head": HEAD},
         "verification": {"tests_passed": True, "ruff_passed": True, "diff_hygiene": True, "reviewed_head": HEAD},
         "codex_review": {"verdict": "pass", "blocking_findings": 0, "reviewed_head": HEAD},
@@ -29,7 +39,10 @@ def _passing_evidence(tmp_path):
         "canary": {"passed": True, "runtime_sha": HEAD, "reviewed_head": HEAD},
     }
     artifacts = {}
-    for name in ("package_install", "verification", "codex_review", "grok_review", "ci", "canary"):
+    for name in (
+        "upgrade", "runtime_api", "outcomes", "opportunity", "package_install",
+        "verification", "codex_review", "grok_review", "ci", "canary",
+    ):
         path = tmp_path / f"{name}.json"
         path.write_text(json.dumps(evidence[name], sort_keys=True), encoding="utf-8")
         artifacts[name] = {
@@ -129,3 +142,16 @@ def test_release_gate_rejects_head_mismatch_ci_canary_or_artifact_tamper(tmp_pat
     assert "ci_missing_or_failed" in blockers
     assert "canary_missing_or_failed" in blockers
     assert "artifact_grok_review_digest_mismatch" in blockers
+
+
+def test_release_gate_rejects_tampered_core_contract_artifact(tmp_path):
+    from scripts.raphael_edition_release_gate import build_release_gate
+
+    evidence = _passing_evidence(tmp_path)
+    (tmp_path / "upgrade.json").write_text("tampered", encoding="utf-8")
+
+    blockers = build_release_gate(
+        evidence, now=NOW, expected_head=HEAD
+    )["blocking_reasons"]
+
+    assert "artifact_upgrade_digest_mismatch" in blockers
