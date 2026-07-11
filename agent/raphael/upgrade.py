@@ -227,7 +227,7 @@ def _failed_phase_report(
             phases=tuple(records),
             failure_class=f"{failed_phase}_failed",
             rollback_status="failed",
-            next_action=f"Manual recovery required: {type(exc).__name__}: {exc}",
+            next_action=f"Manual recovery required: {type(exc).__name__}.",
         )
     return UpgradeReport(
         status="rolled_back",

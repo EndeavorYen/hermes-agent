@@ -168,6 +168,26 @@ def test_pre_snapshot_failure_does_not_attempt_rollback():
     assert host.calls[-1] == "abort"
 
 
+def test_rollback_failure_report_does_not_persist_secret_exception_text():
+    from agent.raphael.upgrade import run_upgrade_transaction
+
+    class SecretFailingRollbackHost(FakeHost):
+        def rollback(self, snapshot_id):
+            raise RuntimeError(
+                "token sk-live-secret at /var/folders/private/runtime.json"
+            )
+
+    report = run_upgrade_transaction(
+        _manifest(), payload=b"raphael-edition",
+        host=SecretFailingRollbackHost(fail_phase="activate"),
+        hermes_version="2026.7.7.2", snapshot_id="snapshot-privacy",
+    ).to_dict()
+
+    assert report["status"] == "rollback_failed"
+    assert "sk-live-secret" not in str(report)
+    assert "/var/folders" not in str(report)
+
+
 def test_manifest_runtime_api_and_state_schema_are_checked_against_live_runtime():
     from agent.raphael.upgrade import UpgradeManifest, run_upgrade_transaction
 
@@ -202,7 +222,7 @@ def test_rollback_failure_is_not_reported_as_recovered():
     assert report.status == "rollback_failed"
     assert report.failure_class == "migrate_failed"
     assert report.rollback_status == "failed"
-    assert "rollback exploded" in report.next_action
+    assert report.next_action == "Manual recovery required: RuntimeError."
 
 
 def test_manifest_rejects_non_finite_or_wrong_typed_versions():

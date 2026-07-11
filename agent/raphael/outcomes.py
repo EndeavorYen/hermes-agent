@@ -109,9 +109,9 @@ class DecisionOutcome:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": "raphael.decision_outcome.v1",
-            "outcome_id": self.outcome_id,
-            "turn_id": self.turn_id,
-            "mission_id": self.mission_id,
+            "outcome_id": _sanitize_text(self.outcome_id),
+            "turn_id": _sanitize_text(self.turn_id),
+            "mission_id": _sanitize_text(self.mission_id),
             "completed": self.completed,
             "corrected": self.corrected,
             "reopened": self.reopened,
@@ -208,6 +208,12 @@ def _sanitize_metadata(value: Any) -> Any:
     if isinstance(value, str):
         return _SECRET_RE.sub("[redacted]", _PRIVATE_PATH_RE.sub("[private-path]", value))
     return value
+
+
+def _sanitize_text(value: Any) -> str:
+    return _SECRET_RE.sub(
+        "[redacted]", _PRIVATE_PATH_RE.sub("[private-path]", str(value))
+    )[:240]
 
 
 def _valid_outcome_record(payload: Mapping[str, Any]) -> bool:

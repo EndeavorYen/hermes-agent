@@ -294,6 +294,14 @@ def test_passed_finalization_advances_active_mission(tmp_path, monkeypatch):
     assert mission.last_evidence == ("focused_tests",)
     assert mission.blockers == ()
     assert mission.next_action == "mission_complete"
+    from agent.raphael.outcomes import read_outcomes
+
+    outcomes = read_outcomes()
+    assert len(outcomes) == 1
+    assert outcomes[0]["turn_id"] == "turn-finalization"
+    assert outcomes[0]["mission_id"] == "mission-finalization"
+    assert outcomes[0]["completed"] is True
+    assert outcomes[0]["proof_valid"] is True
 
 
 def test_blocked_finalization_records_missing_proof_and_safe_next_step(

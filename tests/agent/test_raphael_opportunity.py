@@ -155,3 +155,20 @@ def test_opportunity_redacts_macos_temp_paths_and_free_text_secrets():
 
     assert "/var/folders" not in str(opportunity)
     assert "sk-live-secret" not in str(opportunity)
+
+
+def test_direct_opportunity_serialization_redacts_dedupe_key_and_action():
+    from agent.raphael.opportunity import Opportunity
+
+    payload = Opportunity(
+        opportunity_id="opportunity-direct",
+        dedupe_key="resolved:/var/folders/private/sk-live-secret",
+        kind="resolved_blocker", summary="safe",
+        recommended_action="inspect sk-live-secret",
+        expected_user_value=0.7, confidence=0.8, urgency="medium",
+        interruption_cost="low", risk="R1", estimated_cost="low",
+        observed_at=NOW, expires_at=NOW,
+    ).to_dict()
+
+    assert "/var/folders" not in str(payload)
+    assert "sk-live-secret" not in str(payload)

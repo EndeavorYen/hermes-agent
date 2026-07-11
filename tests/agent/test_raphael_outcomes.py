@@ -164,3 +164,18 @@ def test_outcome_redacts_macos_temp_paths_and_free_text_secrets():
 
     assert "/var/folders" not in str(payload)
     assert "sk-live-secret" not in str(payload)
+
+
+def test_outcome_redacts_private_values_from_identity_fields():
+    from agent.raphael.outcomes import DecisionOutcome
+
+    payload = DecisionOutcome(
+        outcome_id="outcome-sk-live-secret",
+        turn_id="/var/folders/private/turn",
+        mission_id="mission-sk-live-secret",
+        completed=False, corrected=False, reopened=False, proof_valid=False,
+        latency_ms=0, cost_units=0,
+    ).to_dict()
+
+    assert "/var/folders" not in str(payload)
+    assert "sk-live-secret" not in str(payload)

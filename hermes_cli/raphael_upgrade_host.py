@@ -79,47 +79,33 @@ class LocalRaphaelUpgradeHost:
         return {"phase": phase, "status": "passed"}
 
     def rollback(self, snapshot_id: str) -> dict[str, Any]:
-        if _safe_snapshot_id(snapshot_id) != self.snapshot_id:
-            raise RuntimeError("snapshot id does not match this transaction")
-        metadata_path = self.snapshot_dir / "snapshot.json"
-        if not metadata_path.is_file():
-            raise RuntimeError(f"snapshot not found: {self.snapshot_id}")
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        config_backup = self.snapshot_dir / "config.yaml"
-        config_path = self.hermes_home / "config.yaml"
-        if metadata.get("config_present") is True:
-            shutil.copy2(config_backup, config_path)
-        elif config_path.exists():
-            config_path.unlink()
-        state_backup = self.snapshot_dir / "state"
-        raphael_home = self.hermes_home / "raphael"
-        if raphael_home.is_dir():
-            for child in raphael_home.iterdir():
-                if child.name == "snapshots":
-                    continue
-                if child.is_dir():
-                    shutil.rmtree(child)
-                else:
-                    child.unlink()
-        if state_backup.is_dir():
-            for child in state_backup.iterdir():
-                target = raphael_home / child.name
-                if target.is_dir():
-                    shutil.rmtree(target)
-                elif target.exists():
-                    target.unlink()
-                if child.is_dir():
-                    shutil.copytree(child, target)
-                else:
-                    shutil.copy2(child, target)
-        previous_pid = _gateway_pid()
-        self._restart_gateway()
-        self._smoke(previous_pid)
-        self._cleanup_staging()
-        return {"status": "passed", "snapshot_id": self.snapshot_id}
+        replacement: Path | None = None
+        try:
+            if _safe_snapshot_id(snapshot_id) != self.snapshot_id:
+                raise RuntimeError("snapshot id does not match this transaction")
+            metadata_path = self.snapshot_dir / "snapshot.json"
+            if not metadata_path.is_file():
+                raise RuntimeError(f"snapshot not found: {self.snapshot_id}")
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            self._restore_config(metadata)
+
+            replacement = self._prepare_state_restore()
+            self._swap_raphael_state(replacement)
+            replacement = None
+            previous_pid = _gateway_pid()
+            self._restart_gateway()
+            self._smoke(previous_pid)
+            return {"status": "passed", "snapshot_id": self.snapshot_id}
+        finally:
+            if replacement is not None and replacement.exists():
+                shutil.rmtree(replacement)
+            self._cleanup_staging()
 
     def abort(self) -> None:
         self._cleanup_staging()
+        metadata_path = self.snapshot_dir / "snapshot.json"
+        if self.snapshot_dir.exists() and not metadata_path.is_file():
+            shutil.rmtree(self.snapshot_dir)
 
     def _create_snapshot(self) -> None:
         if self.snapshot_dir.exists():
@@ -154,6 +140,73 @@ class LocalRaphaelUpgradeHost:
             + "\n",
             encoding="utf-8",
         )
+
+    def _prepare_state_restore(self) -> Path:
+        self.hermes_home.mkdir(parents=True, exist_ok=True)
+        replacement = Path(
+            tempfile.mkdtemp(prefix=".raphael-restore-", dir=self.hermes_home)
+        )
+        state_backup = self.snapshot_dir / "state"
+        try:
+            if state_backup.is_dir():
+                for child in state_backup.iterdir():
+                    target = replacement / child.name
+                    if child.is_dir():
+                        shutil.copytree(child, target)
+                    else:
+                        shutil.copy2(child, target)
+        except Exception:
+            shutil.rmtree(replacement)
+            raise
+        return replacement
+
+    def _restore_config(self, metadata: dict[str, Any]) -> None:
+        config_path = self.hermes_home / "config.yaml"
+        if metadata.get("config_present") is not True:
+            if config_path.exists():
+                config_path.unlink()
+            return
+        self.hermes_home.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix=".config-restore-", dir=self.hermes_home, delete=False
+        ) as stream:
+            staged_config = Path(stream.name)
+        try:
+            shutil.copy2(self.snapshot_dir / "config.yaml", staged_config)
+            staged_config.replace(config_path)
+        finally:
+            if staged_config.exists():
+                staged_config.unlink()
+
+    def _swap_raphael_state(self, replacement: Path) -> None:
+        raphael_home = self.hermes_home / "raphael"
+        backup_live = Path(
+            tempfile.mkdtemp(prefix=".raphael-before-rollback-", dir=self.hermes_home)
+        )
+        backup_live.rmdir()
+        raphael_home.replace(backup_live)
+        replacement_installed = False
+        try:
+            replacement.replace(raphael_home)
+            replacement_installed = True
+            snapshots = backup_live / "snapshots"
+            if snapshots.exists():
+                snapshots.replace(raphael_home / "snapshots")
+        except Exception:
+            if replacement_installed and raphael_home.exists():
+                failed_restore = Path(
+                    tempfile.mkdtemp(
+                        prefix=".raphael-failed-restore-", dir=self.hermes_home
+                    )
+                )
+                failed_restore.rmdir()
+                raphael_home.replace(failed_restore)
+                backup_live.replace(raphael_home)
+                shutil.rmtree(failed_restore)
+            elif backup_live.exists():
+                backup_live.replace(raphael_home)
+            raise
+        shutil.rmtree(backup_live)
 
     def _write_version_marker(self, manifest: UpgradeManifest) -> None:
         raphael_home = self.hermes_home / "raphael"

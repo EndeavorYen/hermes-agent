@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import hashlib
 from typing import Any
 
 from agent.raphael.proof import (
@@ -169,6 +170,31 @@ def record_raphael_finalization_outcome(
             updated_at=datetime.now(timezone.utc),
         )
     write_active_mission(updated)
+    from agent.raphael.outcomes import DecisionOutcome, append_outcome
+
+    turn_id = str(decision.get("turn_id") or "")
+    if not turn_id:
+        return
+    outcome_digest = hashlib.sha256(
+        f"{turn_id}|{mission_id}|{result.status}".encode("utf-8")
+    ).hexdigest()[:16]
+    append_outcome(
+        DecisionOutcome(
+            outcome_id=f"outcome-{outcome_digest}",
+            turn_id=turn_id,
+            mission_id=mission_id,
+            completed=result.status == "passed",
+            corrected=False,
+            reopened=False,
+            proof_valid=result.status == "passed",
+            latency_ms=0,
+            cost_units=0,
+            metadata={
+                "finalization_status": result.status,
+                "completion_policy": str(decision.get("completion_policy") or ""),
+            },
+        )
+    )
 
 
 def _available_proofs(
