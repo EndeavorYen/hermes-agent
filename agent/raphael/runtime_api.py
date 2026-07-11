@@ -8,7 +8,11 @@ import re
 from agent.raphael.config import raphael_effective_enabled
 from agent.raphael.evolution import read_evolution_records
 from agent.raphael.observer import build_raphael_observation_context
-from agent.raphael.opportunity import opportunity_health, read_opportunity_records
+from agent.raphael.opportunity import (
+    opportunity_health,
+    read_opportunity_records,
+    scan_shadow_opportunities,
+)
 from agent.raphael.skill_trace import render_skill_summary, summarize_skill_usage
 from agent.raphael.state import read_state
 from agent.raphael.status import collect_curator_health, render_status
@@ -50,8 +54,7 @@ class RaphaelVersionContract:
             raise RaphaelCompatibilityError(
                 f"incompatible state schema {state_schema}; expected {self.state_schema}"
             )
-        version = _version_tuple(hermes_version)
-        if not (_version_tuple("2026.7.7.2") <= version < _version_tuple("2026.8")):
+        if not _matches_version_range(hermes_version, self.requires_hermes):
             raise RaphaelCompatibilityError(
                 f"incompatible Hermes version {hermes_version}; "
                 f"requires {self.requires_hermes}"
@@ -63,6 +66,31 @@ def _version_tuple(value: str) -> tuple[int, int, int, int]:
     if not parts:
         raise RaphaelCompatibilityError(f"invalid Hermes version {value!r}")
     return tuple((parts + [0] * 4)[:4])
+
+
+def _matches_version_range(version_text: str, requirement: str) -> bool:
+    version = _version_tuple(version_text)
+    clauses = [clause.strip() for clause in str(requirement).split(",") if clause.strip()]
+    if not clauses:
+        raise RaphaelCompatibilityError("requires_hermes must contain a version range")
+    for clause in clauses:
+        match = re.fullmatch(r"(>=|<=|==|>|<)\s*([0-9]+(?:\.[0-9]+){0,3})", clause)
+        if match is None:
+            raise RaphaelCompatibilityError(
+                f"unsupported Hermes version requirement {clause!r}"
+            )
+        operator, target_text = match.groups()
+        target = _version_tuple(target_text)
+        comparisons = {
+            ">=": version >= target,
+            "<=": version <= target,
+            "==": version == target,
+            ">": version > target,
+            "<": version < target,
+        }
+        if not comparisons[operator]:
+            return False
+    return True
 
 
 def current_version_contract() -> RaphaelVersionContract:
@@ -96,5 +124,6 @@ __all__ = [
     "read_state",
     "render_skill_summary",
     "render_status",
+    "scan_shadow_opportunities",
     "summarize_skill_usage",
 ]

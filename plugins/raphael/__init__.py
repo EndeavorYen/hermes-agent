@@ -16,6 +16,7 @@ from agent.raphael.runtime_api import (
     read_state,
     render_skill_summary,
     render_status,
+    scan_shadow_opportunities,
     summarize_skill_usage,
 )
 
@@ -151,6 +152,17 @@ def handle_pre_llm_call(
     )
     if not context:
         return None
+    try:
+        state = read_state()
+        mission = state.active_mission
+        scan_shadow_opportunities(
+            active_mission=mission.to_dict() if mission is not None else None,
+            evolution_records=read_evolution_records(limit=100),
+            config=_read_config(),
+        )
+    except Exception:
+        # Shadow intelligence must never block the foreground request.
+        pass
     return {"context": context}
 
 

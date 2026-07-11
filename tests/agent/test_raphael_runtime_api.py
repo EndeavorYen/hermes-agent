@@ -54,3 +54,22 @@ def test_bundled_plugin_imports_only_the_public_runtime_facade():
                 private_imports.append(node.module)
 
     assert private_imports == ["agent.raphael.runtime_api"]
+
+
+def test_version_contract_enforces_its_declared_hermes_range():
+    from agent.raphael.runtime_api import (
+        RaphaelCompatibilityError,
+        RaphaelVersionContract,
+    )
+
+    contract = RaphaelVersionContract(
+        raphael_version="2.0.0",
+        runtime_api=1,
+        requires_hermes=">=2026.6,<2026.7",
+        state_schema=2,
+    )
+
+    with pytest.raises(RaphaelCompatibilityError, match="Hermes version"):
+        contract.assert_compatible(
+            hermes_version="2026.7.7.2", runtime_api=1, state_schema=2
+        )

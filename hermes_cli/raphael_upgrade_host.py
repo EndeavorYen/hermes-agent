@@ -65,6 +65,14 @@ class LocalRaphaelUpgradeHost:
             config_path.unlink()
         state_backup = self.snapshot_dir / "state"
         raphael_home = self.hermes_home / "raphael"
+        if raphael_home.is_dir():
+            for child in raphael_home.iterdir():
+                if child.name == "snapshots":
+                    continue
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
         if state_backup.is_dir():
             for child in state_backup.iterdir():
                 target = raphael_home / child.name

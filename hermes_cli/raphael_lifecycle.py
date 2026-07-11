@@ -313,6 +313,11 @@ def _upgrade_command(args: Any) -> int:
         dry_run=getattr(args, "dry_run", False) is True,
         check_only=getattr(args, "check", False) is True,
     )
+    if not (getattr(args, "check", False) is True or getattr(args, "dry_run", False) is True):
+        from utils import atomic_json_write
+
+        report_path = get_hermes_home() / "raphael" / "release" / f"{snapshot_id}.json"
+        atomic_json_write(report_path, report.to_dict(), sort_keys=True)
     print(f"Upgrade status: {report.status}")
     print(f"Raphael: {report.raphael_version}")
     if report.failure_class:

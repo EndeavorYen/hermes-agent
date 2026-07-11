@@ -567,3 +567,45 @@ def test_plugin_status_reports_recorded_shadow_opportunities(monkeypatch, tmp_pa
     assert "Opportunity Engine:" in output
     assert "Recorded: 1" in output
     assert "Executed: 0" in output
+
+
+def test_pre_llm_hook_records_stale_mission_shadow_opportunity(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from agent.raphael.opportunity import read_opportunity_records
+
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _write_config(
+        hermes_home,
+        {
+            "plugins": {"enabled": ["raphael"]},
+            "raphael": {
+                "enabled": True,
+                "mode": "sage_king",
+                "default_conversation_mode_enabled": True,
+                "opportunity": {"mode": "shadow", "stale_after_seconds": 1},
+            },
+        },
+    )
+    plugin = _load_plugin_init()
+    mission = SimpleNamespace(
+        to_dict=lambda: {
+            "mission_id": "mission-stale",
+            "goal": "ship",
+            "proof_status": "pending",
+            "updated_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+        }
+    )
+    monkeypatch.setattr(plugin, "read_state", lambda: SimpleNamespace(active_mission=mission))
+    monkeypatch.setattr(plugin, "read_evolution_records", lambda limit=100: [])
+
+    result = plugin.handle_pre_llm_call(user_message="hello", conversation_history=[])
+
+    assert result is not None
+    records = read_opportunity_records()
+    assert len(records) == 1
+    assert records[0]["kind"] == "stale_mission"
+    assert records[0]["executed"] is False
+    assert records[0]["notified"] is False

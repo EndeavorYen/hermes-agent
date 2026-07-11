@@ -332,6 +332,38 @@ def test_raphael_rollback_restores_latest_snapshot(
     assert _read_config(home)["model"]["default"] == "gpt-5.6-sol"
 
 
+def test_raphael_upgrade_persists_privacy_safe_transaction_report(
+    monkeypatch, tmp_path, capsys
+):
+    from hermes_cli.raphael_lifecycle import raphael_command
+
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _write_config(home, {"model": {"default": "gpt-5.6-sol"}})
+    monkeypatch.setattr(
+        "hermes_cli.raphael_upgrade_host._restart_launchd_gateway", lambda: None
+    )
+
+    exit_code = raphael_command(
+        Namespace(
+            raphael_action="upgrade",
+            check=False,
+            dry_run=False,
+            manifest="",
+            payload="",
+        )
+    )
+
+    assert exit_code == 0
+    assert "Upgrade status: upgraded" in capsys.readouterr().out
+    reports = list((home / "raphael" / "release").glob("upgrade-*.json"))
+    assert len(reports) == 1
+    report = json.loads(reports[0].read_text())
+    assert report["status"] == "upgraded"
+    assert report["rollback_status"] == "not_required"
+    assert _read_config(home)["model"]["default"] == "gpt-5.6-sol"
+
+
 def test_raphael_parser_registers_proposal_approval_actions():
     from hermes_cli._parser import build_top_level_parser
     from hermes_cli.subcommands.raphael import build_raphael_parser

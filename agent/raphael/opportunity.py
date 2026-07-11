@@ -245,6 +245,46 @@ def opportunity_health(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def scan_shadow_opportunities(
+    *,
+    active_mission: Mapping[str, Any] | None,
+    evolution_records: Sequence[Mapping[str, Any]],
+    config: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> tuple[Opportunity, ...]:
+    raphael = config.get("raphael") if isinstance(config, Mapping) else {}
+    raphael = raphael if isinstance(raphael, Mapping) else {}
+    raw_policy = raphael.get("opportunity")
+    raw_policy = raw_policy if isinstance(raw_policy, Mapping) else {}
+    policy = OpportunityPolicy(
+        mode="shadow",
+        stale_after_seconds=_non_negative_int(raw_policy.get("stale_after_seconds"), 86400),
+        cooldown_seconds=_non_negative_int(raw_policy.get("cooldown_seconds"), 3600),
+        expiry_seconds=_non_negative_int(raw_policy.get("expiry_seconds"), 86400),
+    )
+    failure_counts: dict[str, int] = {}
+    for record in evolution_records:
+        if not isinstance(record, Mapping):
+            continue
+        metadata = record.get("metadata")
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        key = str(metadata.get("failure_cluster_id") or "").strip()
+        if key:
+            failure_counts[key] = failure_counts.get(key, 0) + 1
+    prior = read_opportunity_records()
+    opportunities = detect_opportunities(
+        active_mission=active_mission,
+        resolved_blockers=(),
+        recurring_failures=failure_counts,
+        runtime_anomalies=(),
+        prior_records=prior,
+        policy=policy,
+        now=now,
+    )
+    record_shadow_opportunities(opportunities, policy=policy)
+    return opportunities
+
+
 def _recent_dedupe_keys(records, now: datetime, cooldown_seconds: int) -> set[str]:
     keys = set()
     for record in records:
@@ -278,9 +318,15 @@ def _sanitize_text(value: str) -> str:
     return _PRIVATE_PATH_RE.sub("[private-path]", str(value))[:240]
 
 
+def _non_negative_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return default
+    return value
+
+
 __all__ = [
     "GoalNode", "Opportunity", "OpportunityPolicy", "detect_opportunities",
     "get_goal_graph_path", "get_opportunities_path", "opportunity_health",
     "read_goal_graph", "read_opportunity_records", "record_shadow_opportunities",
-    "write_goal_graph",
+    "scan_shadow_opportunities", "write_goal_graph",
 ]

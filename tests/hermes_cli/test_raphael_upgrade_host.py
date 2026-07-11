@@ -33,11 +33,13 @@ def test_local_upgrade_host_snapshot_and_rollback_restore_config(tmp_path):
     )
 
     host.run_phase("snapshot", manifest)
+    (home / "raphael" / "new-after-snapshot.json").write_text("{}")
     _write_config(home, {"model": {"default": "broken"}})
     host.rollback("snapshot-1")
 
     assert yaml.safe_load((home / "config.yaml").read_text()) == original
     assert restarts == [True]
+    assert not (home / "raphael" / "new-after-snapshot.json").exists()
 
 
 def test_local_upgrade_activation_preserves_provider_policy(monkeypatch, tmp_path):
