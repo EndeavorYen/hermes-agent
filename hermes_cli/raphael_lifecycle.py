@@ -269,12 +269,14 @@ def raphael_command(args: Any) -> int:
         return _proposal_command(args)
     print(
         "Usage: hermes raphael "
-        "[install|enable|disable|status|readiness|media-readiness|release-gate|uninstall|proposal]"
+        "[install|enable|disable|status|upgrade|rollback|version|readiness|"
+        "media-readiness|release-gate|uninstall|proposal]"
     )
     return 2
 
 
 def _upgrade_command(args: Any) -> int:
+    from hermes_cli import __release_date__
     from agent.raphael.runtime_api import current_version_contract
     from agent.raphael.upgrade import UpgradeManifest, run_upgrade_transaction
     from hermes_cli.raphael_upgrade_host import LocalRaphaelUpgradeHost
@@ -294,7 +296,15 @@ def _upgrade_command(args: Any) -> int:
             print(f"Upgrade status: blocked\nFailure class: invalid_release_input\n{exc}")
             return 1
     else:
-        payload = f"raphael-edition:{contract.raphael_version}".encode("utf-8")
+        payload = json.dumps(
+            {
+                "kind": "bundled_raphael_activation",
+                "raphael_version": contract.raphael_version,
+                "runtime_api": contract.runtime_api,
+                "state_schema": contract.state_schema,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
         manifest = UpgradeManifest(
             raphael_version=contract.raphael_version,
             runtime_api=contract.runtime_api,
@@ -303,12 +313,14 @@ def _upgrade_command(args: Any) -> int:
             payload_sha256=hashlib.sha256(payload).hexdigest(),
         )
     snapshot_id = datetime.now(timezone.utc).strftime("upgrade-%Y%m%dT%H%M%S%fZ")
-    host = LocalRaphaelUpgradeHost(get_hermes_home(), snapshot_id=snapshot_id)
+    host = LocalRaphaelUpgradeHost(
+        get_hermes_home(), snapshot_id=snapshot_id, payload=payload
+    )
     report = run_upgrade_transaction(
         manifest,
         payload=payload,
         host=host,
-        hermes_version="2026.7.7.2",
+        hermes_version=__release_date__,
         snapshot_id=snapshot_id,
         dry_run=getattr(args, "dry_run", False) is True,
         check_only=getattr(args, "check", False) is True,

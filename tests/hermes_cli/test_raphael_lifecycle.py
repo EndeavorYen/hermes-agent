@@ -277,6 +277,16 @@ def test_raphael_version_command_reports_public_contract(capsys):
     assert "State schema: 2" in out
 
 
+def test_unknown_raphael_action_usage_lists_edition_commands(capsys):
+    from hermes_cli.raphael_lifecycle import raphael_command
+
+    assert raphael_command(Namespace(raphael_action="unknown")) == 2
+    output = capsys.readouterr().out
+    assert "upgrade" in output
+    assert "rollback" in output
+    assert "version" in output
+
+
 def test_raphael_upgrade_check_is_non_mutating(monkeypatch, tmp_path, capsys):
     from hermes_cli.raphael_lifecycle import raphael_command
 
@@ -299,6 +309,44 @@ def test_raphael_upgrade_check_is_non_mutating(monkeypatch, tmp_path, capsys):
     assert not (home / "raphael").exists()
 
 
+def test_raphael_upgrade_check_uses_live_release_identity(monkeypatch, tmp_path, capsys):
+    import hermes_cli
+
+    from hermes_cli.raphael_lifecycle import raphael_command
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setattr(hermes_cli, "__release_date__", "2026.8.0")
+
+    exit_code = raphael_command(
+        Namespace(
+            raphael_action="upgrade", check=True, dry_run=False,
+            manifest="", payload="",
+        )
+    )
+
+    assert exit_code == 1
+    assert "Failure class: incompatible_runtime" in capsys.readouterr().out
+
+
+def test_raphael_upgrade_dry_run_checks_plan_without_runtime_state(monkeypatch, tmp_path, capsys):
+    from hermes_cli.raphael_lifecycle import raphael_command
+
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    exit_code = raphael_command(
+        Namespace(
+            raphael_action="upgrade", check=False, dry_run=True,
+            manifest="", payload="",
+        )
+    )
+
+    assert exit_code == 0
+    assert "Upgrade status: dry_run_ready" in capsys.readouterr().out
+    assert not (home / "config.yaml").exists()
+    assert not (home / "raphael").exists()
+
+
 def test_raphael_rollback_restores_latest_snapshot(
     monkeypatch, tmp_path, capsys
 ):
@@ -317,12 +365,15 @@ def test_raphael_rollback_restores_latest_snapshot(
         payload_sha256="0" * 64,
     )
     host = LocalRaphaelUpgradeHost(
-        home, snapshot_id="upgrade-1", restart_gateway=lambda: None
+        home, snapshot_id="upgrade-1", restart_gateway=lambda: None, smoke=lambda: None
     )
     host.run_phase("snapshot", manifest)
     _write_config(home, {"model": {"default": "broken"}})
     monkeypatch.setattr(
         "hermes_cli.raphael_upgrade_host._restart_launchd_gateway", lambda: None
+    )
+    monkeypatch.setattr(
+        "hermes_cli.raphael_upgrade_host._default_runtime_smoke", lambda: None
     )
 
     exit_code = raphael_command(Namespace(raphael_action="rollback"))
@@ -342,6 +393,9 @@ def test_raphael_upgrade_persists_privacy_safe_transaction_report(
     _write_config(home, {"model": {"default": "gpt-5.6-sol"}})
     monkeypatch.setattr(
         "hermes_cli.raphael_upgrade_host._restart_launchd_gateway", lambda: None
+    )
+    monkeypatch.setattr(
+        "hermes_cli.raphael_upgrade_host._default_runtime_smoke", lambda: None
     )
 
     exit_code = raphael_command(

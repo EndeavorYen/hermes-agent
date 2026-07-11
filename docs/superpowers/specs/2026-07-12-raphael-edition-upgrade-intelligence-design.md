@@ -28,10 +28,12 @@ tools, enables public delivery, or overwrites user memory and skills.
 ## Package Boundaries
 
 `agent.raphael.runtime_api` is the versioned facade between Hermes and Raphael.
-The bundled plugin imports only this facade. The facade exposes lifecycle,
-turn planning, finalization, post-turn review, status and migration contracts.
-The first implementation remains bundled with this fork, but private Hermes
-imports must not leak back into `plugins/raphael`.
+The bundled plugin imports only explicit facade operations for observation,
+lifecycle, status, skill summary, and shadow-opportunity scanning. It does not
+receive raw config loaders or private Hermes functions through re-exports.
+Planning, finalization, post-turn review, and migration remain core-owned until
+a real external consumer requires versioned hooks; they are not falsely
+advertised as v1 plugin APIs.
 
 Compatibility is represented by `RaphaelVersionContract`:
 
@@ -49,9 +51,13 @@ release manifests fail closed before activation.
 
 The upgrader is a deterministic state machine with injectable host operations.
 It records every phase and rollback action in a privacy-safe JSON report.
-Release sources are local manifests in the first version; remote download and
-signature verification are deferred until a signed release channel exists.
-The manifest still requires a SHA-256 digest so the contract does not change.
+Release sources are local bundled-activation plans in the first version;
+remote package download and signature verification are deferred until a signed
+release channel exists. The activation plan is strict JSON bound to the
+manifest's Raphael, runtime API, and state-schema versions. `stage` materializes
+that verified plan in an isolated temporary directory and `migrate` writes the
+state-schema marker after snapshot. No phase reports pass without executing its
+defined v1 responsibility.
 
 The phases are `preflight`, `resolve`, `stage`, `snapshot`, `migrate`,
 `activate`, `verify`, and `commit`. A failed phase enters `rollback`; rollback

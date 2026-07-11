@@ -236,12 +236,22 @@ def read_opportunity_records(*, limit: int = 500) -> list[dict[str, Any]]:
     return records
 
 
-def opportunity_health(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def opportunity_health(
+    records: Sequence[Mapping[str, Any]], *, now: datetime | None = None
+) -> dict[str, Any]:
+    current = _ensure_utc(now or datetime.now(timezone.utc))
+    active = [
+        item
+        for item in records
+        if isinstance(item, Mapping)
+        and (expires := _parse_datetime(item.get("expires_at"))) is not None
+        and expires > current
+    ]
     return {
         "mode": "shadow",
-        "recorded": len(records),
-        "executed": sum(item.get("executed") is True for item in records),
-        "notified": sum(item.get("notified") is True for item in records),
+        "recorded": len(active),
+        "executed": sum(item.get("executed") is True for item in active),
+        "notified": sum(item.get("notified") is True for item in active),
     }
 
 

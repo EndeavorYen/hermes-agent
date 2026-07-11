@@ -4,13 +4,22 @@ import hashlib
 
 
 class FakeHost:
-    def __init__(self, *, fail_phase: str = "", rollback_fails: bool = False):
+    def __init__(self, *, fail_phase: str = "", soft_fail_phase: str = "", rollback_fails: bool = False):
         self.fail_phase = fail_phase
+        self.soft_fail_phase = soft_fail_phase
         self.rollback_fails = rollback_fails
         self.calls: list[str] = []
 
     def run_phase(self, phase, manifest):
         self.calls.append(phase)
+        if phase == self.fail_phase:
+            raise RuntimeError(f"{phase} exploded")
+        if phase == self.soft_fail_phase:
+            return {"phase": phase, "status": "failed"}
+        return {"phase": phase, "status": "passed"}
+
+    def check_phase(self, phase, manifest):
+        self.calls.append(f"check:{phase}")
         if phase == self.fail_phase:
             raise RuntimeError(f"{phase} exploded")
         return {"phase": phase, "status": "passed"}
@@ -57,7 +66,7 @@ def test_upgrade_transaction_runs_every_phase_and_commits():
 
 
 def test_dry_run_validates_without_host_mutation():
-    from agent.raphael.upgrade import run_upgrade_transaction
+    from agent.raphael.upgrade import UPGRADE_PHASES, run_upgrade_transaction
 
     host = FakeHost()
     report = run_upgrade_transaction(
@@ -70,7 +79,7 @@ def test_dry_run_validates_without_host_mutation():
     )
 
     assert report.status == "dry_run_ready"
-    assert host.calls == []
+    assert host.calls == [f"check:{phase}" for phase in UPGRADE_PHASES]
 
 
 def test_check_only_validates_without_host_mutation():
@@ -124,6 +133,54 @@ def test_phase_failure_rolls_back_snapshot():
     assert report.rollback_status == "passed"
     assert host.calls[-1] == "rollback:snapshot-1"
     assert "verify" not in host.calls
+
+
+def test_soft_failed_phase_is_not_reported_as_upgraded():
+    from agent.raphael.upgrade import run_upgrade_transaction
+
+    host = FakeHost(soft_fail_phase="activate")
+    report = run_upgrade_transaction(
+        _manifest(), payload=b"raphael-edition", host=host,
+        hermes_version="2026.7.7.2", snapshot_id="snapshot-1",
+    )
+
+    assert report.status == "rolled_back"
+    assert report.failure_class == "activate_failed"
+    assert report.rollback_status == "passed"
+
+
+def test_pre_snapshot_failure_does_not_attempt_rollback():
+    from agent.raphael.upgrade import run_upgrade_transaction
+
+    host = FakeHost(fail_phase="preflight")
+    report = run_upgrade_transaction(
+        _manifest(), payload=b"raphael-edition", host=host,
+        hermes_version="2026.7.7.2", snapshot_id="snapshot-1",
+    )
+
+    assert report.status == "blocked"
+    assert report.failure_class == "preflight_failed"
+    assert report.rollback_status == "not_available"
+    assert not any(call.startswith("rollback:") for call in host.calls)
+
+
+def test_manifest_runtime_api_and_state_schema_are_checked_against_live_runtime():
+    from agent.raphael.upgrade import UpgradeManifest, run_upgrade_transaction
+
+    host = FakeHost()
+    bad = UpgradeManifest(
+        raphael_version="1.0.0", runtime_api=99,
+        requires_hermes=">=2026.7.7.2,<2026.8", state_schema=99,
+        payload_sha256=hashlib.sha256(b"raphael-edition").hexdigest(),
+    )
+    report = run_upgrade_transaction(
+        bad, payload=b"raphael-edition", host=host,
+        hermes_version="2026.7.7.2", snapshot_id="snapshot-1",
+    )
+
+    assert report.status == "blocked"
+    assert report.failure_class == "incompatible_runtime"
+    assert host.calls == []
 
 
 def test_rollback_failure_is_not_reported_as_recovered():

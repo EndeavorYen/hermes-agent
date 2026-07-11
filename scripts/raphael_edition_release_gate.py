@@ -7,20 +7,31 @@ import argparse
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import json
+import hashlib
 import math
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "raphael.edition_release.v1"
 MAX_EVIDENCE_AGE = timedelta(hours=24)
-PUBLIC_CLAIM = "Raphael Edition upgrade and shadow intelligence slice is ready."
+PUBLIC_CLAIM = "Raphael Edition release evidence passed for the reviewed commit."
+REQUIRED_ARTIFACTS = (
+    "package_install", "verification", "codex_review", "grok_review", "ci", "canary"
+)
 
 
 def build_release_gate(
-    evidence: Mapping[str, Any], *, now: datetime | None = None
+    evidence: Mapping[str, Any], *, expected_head: str, now: datetime | None = None
 ) -> dict[str, Any]:
     current = _ensure_utc(now or datetime.now(timezone.utc))
     blockers: list[str] = []
+    reviewed_head = str(evidence.get("reviewed_head") or "")
+    if (
+        not _valid_sha(expected_head)
+        or not _valid_sha(reviewed_head)
+        or reviewed_head != expected_head
+    ):
+        blockers.append("reviewed_head_mismatch")
     observed = _parse_datetime(evidence.get("generated_at"))
     if observed is None:
         blockers.append("evidence_timestamp_invalid")
@@ -64,14 +75,31 @@ def build_release_gate(
             blockers.append(f"verification_{key}_failed")
     for name in ("codex_review", "grok_review"):
         review = _mapping(evidence.get(name))
-        if review.get("verdict") != "pass" or review.get("blocking_findings") != 0:
+        if (
+            review.get("verdict") != "pass"
+            or review.get("blocking_findings") != 0
+            or review.get("reviewed_head") != expected_head
+        ):
             blockers.append(f"{name}_missing_or_failed")
+
+    ci = _mapping(evidence.get("ci"))
+    if ci.get("conclusion") != "success" or ci.get("reviewed_head") != expected_head:
+        blockers.append("ci_missing_or_failed")
+    canary = _mapping(evidence.get("canary"))
+    if (
+        canary.get("passed") is not True
+        or canary.get("runtime_sha") != expected_head
+        or canary.get("reviewed_head") != expected_head
+    ):
+        blockers.append("canary_missing_or_failed")
+    blockers.extend(_artifact_blockers(evidence, expected_head=expected_head))
 
     blockers = list(dict.fromkeys(blockers))
     ready = not blockers
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": current.isoformat(),
+        "reviewed_head": reviewed_head,
         "status": "raphael_edition_ready" if ready else "blocked",
         "blocking_reasons": blockers,
         "public_claim": PUBLIC_CLAIM if ready else "",
@@ -84,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--now", default="")
+    parser.add_argument("--expected-head", required=True)
     args = parser.parse_args(argv)
     try:
         raw = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
@@ -92,11 +121,12 @@ def main(argv: list[str] | None = None) -> int:
         now = _parse_datetime(args.now) if args.now else None
         if args.now and now is None:
             raise ValueError("--now must be ISO-8601")
-        report = build_release_gate(raw, now=now)
+        report = build_release_gate(raw, now=now, expected_head=args.expected_head)
     except Exception as exc:
         report = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(),
+            "reviewed_head": str(args.expected_head or ""),
             "status": "blocked",
             "blocking_reasons": ["evidence_load_failed"],
             "public_claim": "",
@@ -124,6 +154,45 @@ def _exact_one(value: Any) -> bool:
         and math.isfinite(float(value))
         and float(value) == 1.0
     )
+
+
+def _valid_sha(value: str) -> bool:
+    return len(value) == 40 and all(char in "0123456789abcdef" for char in value)
+
+
+def _artifact_blockers(
+    evidence: Mapping[str, Any], *, expected_head: str
+) -> list[str]:
+    blockers = []
+    artifacts = _mapping(evidence.get("artifacts"))
+    for name in REQUIRED_ARTIFACTS:
+        descriptor = _mapping(artifacts.get(name))
+        path_text = descriptor.get("path")
+        expected_digest = descriptor.get("sha256")
+        if not isinstance(path_text, str) or not isinstance(expected_digest, str):
+            blockers.append(f"artifact_{name}_missing")
+            continue
+        path = Path(path_text).expanduser()
+        if not path.is_file():
+            blockers.append(f"artifact_{name}_missing")
+            continue
+        actual_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual_digest != expected_digest:
+            blockers.append(f"artifact_{name}_digest_mismatch")
+            continue
+        try:
+            artifact_payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            blockers.append(f"artifact_{name}_invalid")
+            continue
+        source_payload = evidence.get(name)
+        if artifact_payload != source_payload:
+            blockers.append(f"artifact_{name}_content_mismatch")
+        if isinstance(artifact_payload, Mapping):
+            artifact_head = artifact_payload.get("reviewed_head")
+            if artifact_head != expected_head:
+                blockers.append(f"artifact_{name}_head_mismatch")
+    return blockers
 
 
 def _parse_datetime(value: Any) -> datetime | None:

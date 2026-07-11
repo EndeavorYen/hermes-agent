@@ -181,12 +181,12 @@ def test_pre_llm_hook_forwards_turn_origin_and_runtime_contract(monkeypatch):
     plugin = _load_plugin_init()
     captured = {}
 
-    def fake_context(user_message, **kwargs):
-        captured["user_message"] = user_message
+    def fake_context(**kwargs):
+        captured["user_message"] = kwargs.pop("user_message")
         captured.update(kwargs)
         return "raphael-context"
 
-    monkeypatch.setattr(plugin, "build_raphael_observation_context", fake_context)
+    monkeypatch.setattr(plugin, "build_plugin_observation", fake_context)
 
     result = plugin.handle_pre_llm_call(
         user_message="review internal state",
@@ -198,7 +198,6 @@ def test_pre_llm_hook_forwards_turn_origin_and_runtime_contract(monkeypatch):
     assert result == {"context": "raphael-context"}
     assert captured["turn_origin"] == "background_review"
     assert captured["runtime_contract"]["base_model"] == "gpt-5.6-terra"
-    assert captured["include_control_context"] is False
 
 
 def test_raphael_manifest_declares_public_slash_commands(monkeypatch, tmp_path):
@@ -372,10 +371,10 @@ def test_disabled_status_does_not_read_or_create_state(
     )
     plugin = _load_plugin_init()
 
-    def _fail_read_state():
-        raise AssertionError("disabled Raphael status must not read state")
+    def _fail_render_status():
+        raise AssertionError("disabled Raphael status must not render state")
 
-    monkeypatch.setattr(plugin, "read_state", _fail_read_state)
+    monkeypatch.setattr(plugin, "render_plugin_status", _fail_render_status)
 
     assert plugin.handle_status("") == DISABLED_STATUS_MESSAGE
     assert not (hermes_home / "raphael").exists()
@@ -392,10 +391,7 @@ def test_disabled_skills_does_not_read_usage_or_create_state(
     )
     plugin = _load_plugin_init()
 
-    def _fail_summarize_skill_usage(**_kwargs):
-        raise AssertionError("disabled Raphael skills must not read usage")
-
-    monkeypatch.setattr(plugin, "summarize_skill_usage", _fail_summarize_skill_usage)
+    monkeypatch.setattr(plugin, "render_plugin_skill_summary", lambda: None)
 
     assert plugin.handle_skills("") == DISABLED_SKILLS_MESSAGE
     assert not (hermes_home / "raphael").exists()
@@ -472,19 +468,24 @@ def test_max_status_cards_invalid_values_fall_back_and_minimum_is_one(
 ):
     hermes_home = tmp_path / "hermes_home"
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    plugin = _load_plugin_init()
+    from agent.raphael import runtime_api
+
+    captured = []
+    monkeypatch.setattr(runtime_api, "_render_status", lambda _state, **kwargs: captured.append(kwargs) or "ok")
 
     _write_config(
         hermes_home,
         {"raphael": {"enabled": True, "max_status_cards": "invalid"}},
     )
-    assert plugin._max_status_cards() == 20
+    runtime_api.render_plugin_status()
+    assert captured[-1]["max_cards"] == 20
 
     _write_config(
         hermes_home,
         {"raphael": {"enabled": True, "max_status_cards": 0}},
     )
-    assert plugin._max_status_cards() == 1
+    runtime_api.render_plugin_status()
+    assert captured[-1]["max_cards"] == 1
 
 
 def test_skill_trace_limits_invalid_values_fall_back_and_minimum_is_zero(
@@ -492,11 +493,16 @@ def test_skill_trace_limits_invalid_values_fall_back_and_minimum_is_zero(
 ):
     hermes_home = tmp_path / "hermes_home"
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    plugin = _load_plugin_init()
+    from agent.raphael import runtime_api
+
+    captured = []
+    monkeypatch.setattr(runtime_api, "_summarize_skill_usage", lambda **kwargs: captured.append(kwargs) or [])
+    monkeypatch.setattr(runtime_api, "_render_skill_summary", lambda _summaries: "ok")
 
     _write_config(
         hermes_home,
         {
+            "plugins": {"enabled": ["raphael"]},
             "raphael": {
                 "enabled": True,
                 "skill_trace": {
@@ -506,12 +512,13 @@ def test_skill_trace_limits_invalid_values_fall_back_and_minimum_is_zero(
             }
         },
     )
-    assert plugin._max_skill_summary_rows() == 20
-    assert plugin._max_trace_events() == 500
+    assert runtime_api.render_plugin_skill_summary() == "ok"
+    assert captured[-1] == {"max_rows": 20, "max_trace_events": 500}
 
     _write_config(
         hermes_home,
         {
+            "plugins": {"enabled": ["raphael"]},
             "raphael": {
                 "enabled": True,
                 "skill_trace": {
@@ -521,8 +528,8 @@ def test_skill_trace_limits_invalid_values_fall_back_and_minimum_is_zero(
             }
         },
     )
-    assert plugin._max_skill_summary_rows() == 0
-    assert plugin._max_trace_events() == 0
+    assert runtime_api.render_plugin_skill_summary() == "ok"
+    assert captured[-1] == {"max_rows": 0, "max_trace_events": 0}
 
 
 def test_plugin_status_reports_recorded_shadow_opportunities(monkeypatch, tmp_path):
@@ -570,11 +577,6 @@ def test_plugin_status_reports_recorded_shadow_opportunities(monkeypatch, tmp_pa
 
 
 def test_pre_llm_hook_records_stale_mission_shadow_opportunity(monkeypatch, tmp_path):
-    from datetime import datetime, timedelta, timezone
-    from types import SimpleNamespace
-
-    from agent.raphael.opportunity import read_opportunity_records
-
     hermes_home = tmp_path / "hermes_home"
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     _write_config(
@@ -590,22 +592,10 @@ def test_pre_llm_hook_records_stale_mission_shadow_opportunity(monkeypatch, tmp_
         },
     )
     plugin = _load_plugin_init()
-    mission = SimpleNamespace(
-        to_dict=lambda: {
-            "mission_id": "mission-stale",
-            "goal": "ship",
-            "proof_status": "pending",
-            "updated_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
-        }
-    )
-    monkeypatch.setattr(plugin, "read_state", lambda: SimpleNamespace(active_mission=mission))
-    monkeypatch.setattr(plugin, "read_evolution_records", lambda limit=100: [])
+    scans = []
+    monkeypatch.setattr(plugin, "scan_plugin_shadow_opportunities", lambda: scans.append(True))
 
     result = plugin.handle_pre_llm_call(user_message="hello", conversation_history=[])
 
     assert result is not None
-    records = read_opportunity_records()
-    assert len(records) == 1
-    assert records[0]["kind"] == "stale_mission"
-    assert records[0]["executed"] is False
-    assert records[0]["notified"] is False
+    assert scans == [True]

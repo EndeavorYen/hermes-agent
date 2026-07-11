@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import tempfile
+import time
 from typing import Any, Callable
 
 from agent.raphael.upgrade import UpgradeManifest
@@ -19,11 +21,16 @@ class LocalRaphaelUpgradeHost:
         hermes_home: str | Path,
         *,
         snapshot_id: str,
+        payload: bytes = b"",
         restart_gateway: Callable[[], None] | None = None,
+        smoke: Callable[[], None] | None = None,
     ):
         self.hermes_home = Path(hermes_home).expanduser().resolve()
         self.snapshot_id = _safe_snapshot_id(snapshot_id)
+        self.payload = bytes(payload)
         self._restart_gateway = restart_gateway or _restart_launchd_gateway
+        self._smoke = smoke or _default_runtime_smoke
+        self._staging_dir: Path | None = None
 
     @property
     def snapshot_dir(self) -> Path:
@@ -35,8 +42,16 @@ class LocalRaphaelUpgradeHost:
         if phase == "preflight":
             if sys.platform != "darwin":
                 raise RuntimeError("Raphael Edition v1 supports macOS only")
+        elif phase == "resolve":
+            self._validate_activation_plan(manifest)
+        elif phase == "stage":
+            self._validate_activation_plan(manifest)
+            self._staging_dir = Path(tempfile.mkdtemp(prefix="raphael-edition-stage-"))
+            (self._staging_dir / "activation-plan.json").write_bytes(self.payload)
         elif phase == "snapshot":
             self._create_snapshot()
+        elif phase == "migrate":
+            self._write_state_schema_marker(manifest)
         elif phase == "activate":
             result = enable_raphael_mode()
             if not result.enabled:
@@ -46,8 +61,19 @@ class LocalRaphaelUpgradeHost:
             result = raphael_setup_doctor()
             if not result.local_setup_ready:
                 raise RuntimeError(result.message)
+            self._smoke()
         elif phase == "commit":
             self._write_version_marker(manifest)
+            self._cleanup_staging()
+        return {"phase": phase, "status": "passed"}
+
+    def check_phase(
+        self, phase: str, manifest: UpgradeManifest
+    ) -> dict[str, Any]:
+        if phase == "preflight" and sys.platform != "darwin":
+            raise RuntimeError("Raphael Edition v1 supports macOS only")
+        if phase in {"resolve", "stage", "migrate", "activate", "verify", "commit"}:
+            self._validate_activation_plan(manifest)
         return {"phase": phase, "status": "passed"}
 
     def rollback(self, snapshot_id: str) -> dict[str, Any]:
@@ -85,6 +111,8 @@ class LocalRaphaelUpgradeHost:
                 else:
                     shutil.copy2(child, target)
         self._restart_gateway()
+        self._smoke()
+        self._cleanup_staging()
         return {"status": "passed", "snapshot_id": self.snapshot_id}
 
     def _create_snapshot(self) -> None:
@@ -140,6 +168,43 @@ class LocalRaphaelUpgradeHost:
             encoding="utf-8",
         )
 
+    def _write_state_schema_marker(self, manifest: UpgradeManifest) -> None:
+        raphael_home = self.hermes_home / "raphael"
+        raphael_home.mkdir(parents=True, exist_ok=True)
+        (raphael_home / "state-schema.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "raphael.state_schema_marker.v1",
+                    "state_schema": manifest.state_schema,
+                    "migrated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _validate_activation_plan(self, manifest: UpgradeManifest) -> dict[str, Any]:
+        try:
+            plan = json.loads(self.payload.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError("activation plan must be valid UTF-8 JSON") from exc
+        expected = {
+            "kind": "bundled_raphael_activation",
+            "raphael_version": manifest.raphael_version,
+            "runtime_api": manifest.runtime_api,
+            "state_schema": manifest.state_schema,
+        }
+        if not isinstance(plan, dict) or any(plan.get(key) != value for key, value in expected.items()):
+            raise RuntimeError("activation plan does not match the trusted manifest")
+        return plan
+
+    def _cleanup_staging(self) -> None:
+        if self._staging_dir is not None and self._staging_dir.exists():
+            shutil.rmtree(self._staging_dir)
+        self._staging_dir = None
+
 
 def _safe_snapshot_id(value: str) -> str:
     text = str(value or "").strip()
@@ -152,6 +217,17 @@ def _restart_launchd_gateway() -> None:
     from hermes_cli.gateway import launchd_restart
 
     launchd_restart()
+
+
+def _default_runtime_smoke() -> None:
+    from gateway.status import get_running_pid
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if get_running_pid() is not None:
+            return
+        time.sleep(0.2)
+    raise RuntimeError("gateway process smoke failed after restart")
 
 
 __all__ = ["LocalRaphaelUpgradeHost"]

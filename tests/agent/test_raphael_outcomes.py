@@ -102,3 +102,65 @@ def test_outcome_rejects_negative_or_non_finite_metrics():
             latency_ms=-1,
             cost_units=0,
         )
+
+
+def test_calibrated_confidence_requires_minimum_outcome_samples():
+    from agent.raphael.outcomes import StrategyCandidate
+
+    payload = {
+        "strategy": "challenger",
+        "expected_value": 0.8,
+        "confidence": 0.7,
+        "confidence_source": "calibrated",
+        "calibration_samples": 0,
+        "cost": "low",
+        "risk": "R0",
+        "reversible": True,
+    }
+
+    with pytest.raises(ValueError, match="calibration_samples"):
+        StrategyCandidate.from_mapping(payload)
+
+    payload["calibration_samples"] = 20
+    assert StrategyCandidate.from_mapping(payload).calibration_samples == 20
+
+
+def test_malformed_outcome_rows_do_not_inflate_summary(monkeypatch, tmp_path):
+    from agent.raphael.outcomes import (
+        DecisionOutcome,
+        append_outcome,
+        get_outcomes_path,
+        read_outcomes,
+        summarize_outcomes,
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    path = get_outcomes_path()
+    path.parent.mkdir(parents=True)
+    path.write_text('{"completed":true,"latency_ms":"bad"}\n', encoding="utf-8")
+    append_outcome(
+        DecisionOutcome(
+            outcome_id="valid", turn_id="turn-valid", mission_id="",
+            completed=True, corrected=False, reopened=False, proof_valid=True,
+            latency_ms=10, cost_units=1,
+        )
+    )
+
+    records = read_outcomes()
+
+    assert len(records) == 1
+    assert summarize_outcomes(records)["sample_count"] == 1
+
+
+def test_outcome_redacts_macos_temp_paths_and_free_text_secrets():
+    from agent.raphael.outcomes import DecisionOutcome
+
+    payload = DecisionOutcome(
+        outcome_id="privacy", turn_id="turn-privacy", mission_id="",
+        completed=False, corrected=False, reopened=False, proof_valid=False,
+        latency_ms=0, cost_units=0,
+        metadata={"note": "see /var/folders/abc/result and sk-live-secret"},
+    ).to_dict()
+
+    assert "/var/folders" not in str(payload)
+    assert "sk-live-secret" not in str(payload)

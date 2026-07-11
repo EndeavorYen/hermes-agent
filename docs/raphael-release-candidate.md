@@ -49,4 +49,8 @@ The upgrade/runtime-API/outcome/shadow-opportunity slice uses
 and rollback fault injection pass, runtime API v1/state schema v2 are
 compatible, outcome evidence is privacy-safe, Opportunity Engine remains
 shadow-only with zero executions and notifications, package/verification
-evidence passes, and both Codex and Grok reviews report zero blockers.
+evidence passes, and both Codex and Grok reviews report zero blockers. Every
+required artifact is bound by SHA-256 to one reviewed commit; GitHub CI and the
+live runtime canary must report that same commit. Its scoped claim is only that
+release evidence passed for the reviewed commit. It does not bypass branch
+governance or authorize promotion by itself.

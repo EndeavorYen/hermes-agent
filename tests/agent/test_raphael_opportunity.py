@@ -119,3 +119,25 @@ def test_goal_graph_round_trips_paused_dependencies(monkeypatch, tmp_path):
     assert graph[0].dependencies == ("goal-child",)
     assert graph[1].status == "paused"
     assert "/private/tmp" not in graph[1].summary
+
+
+def test_opportunity_health_excludes_expired_records():
+    from agent.raphael.opportunity import opportunity_health
+
+    health = opportunity_health(
+        (
+            {
+                "expires_at": (NOW - timedelta(seconds=1)).isoformat(),
+                "executed": False,
+                "notified": False,
+            },
+            {
+                "expires_at": (NOW + timedelta(hours=1)).isoformat(),
+                "executed": False,
+                "notified": False,
+            },
+        ),
+        now=NOW,
+    )
+
+    assert health == {"mode": "shadow", "recorded": 1, "executed": 0, "notified": 0}

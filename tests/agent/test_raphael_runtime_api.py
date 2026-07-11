@@ -73,3 +73,27 @@ def test_version_contract_enforces_its_declared_hermes_range():
         contract.assert_compatible(
             hermes_version="2026.7.7.2", runtime_api=1, state_schema=2
         )
+
+
+def test_runtime_facade_exports_only_versioned_plugin_operations():
+    from agent.raphael import runtime_api
+
+    assert set(runtime_api.__all__) == {
+        "RAPHAEL_RUNTIME_API_VERSION",
+        "RAPHAEL_STATE_SCHEMA_VERSION",
+        "RAPHAEL_VERSION",
+        "RaphaelCompatibilityError",
+        "RaphaelVersionContract",
+        "build_plugin_observation",
+        "current_version_contract",
+        "disable_plugin_mode",
+        "enable_plugin_mode",
+        "plugin_doctor",
+        "plugin_effective_enabled",
+        "render_plugin_skill_summary",
+        "render_plugin_status",
+        "scan_plugin_shadow_opportunities",
+    }
+    assert not hasattr(runtime_api, "cfg_get")
+    assert not hasattr(runtime_api, "load_config")
+    assert not hasattr(runtime_api, "read_raw_config")

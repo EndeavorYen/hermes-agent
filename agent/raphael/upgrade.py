@@ -12,6 +12,7 @@ from typing import Any, Protocol
 from agent.raphael.runtime_api import (
     RaphaelCompatibilityError,
     RaphaelVersionContract,
+    current_version_contract,
 )
 
 UPGRADE_PHASES = (
@@ -36,6 +37,10 @@ class UpgradeHost(Protocol):
     ) -> Mapping[str, Any]: ...
 
     def rollback(self, snapshot_id: str) -> Mapping[str, Any]: ...
+
+    def check_phase(
+        self, phase: str, manifest: "UpgradeManifest"
+    ) -> Mapping[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -118,9 +123,32 @@ def run_upgrade_transaction(
     if check_only:
         return UpgradeReport(status="compatible", raphael_version=manifest.raphael_version)
     if dry_run:
-        return UpgradeReport(status="dry_run_ready", raphael_version=manifest.raphael_version)
+        records: list[Mapping[str, Any]] = []
+        for phase in UPGRADE_PHASES:
+            try:
+                raw = host.check_phase(phase, manifest)
+                record = dict(raw) if isinstance(raw, Mapping) else {}
+                record.setdefault("phase", phase)
+                record.setdefault("status", "passed")
+                if record.get("status") != "passed":
+                    raise RuntimeError(f"dry-run phase returned {record.get('status')!r}")
+                records.append(record)
+            except Exception as exc:
+                return UpgradeReport(
+                    status="blocked",
+                    raphael_version=manifest.raphael_version,
+                    phases=tuple(records),
+                    failure_class=f"dry_run_{phase}_failed",
+                    next_action=f"Fix the {phase} preflight before upgrading: {type(exc).__name__}",
+                )
+        return UpgradeReport(
+            status="dry_run_ready",
+            raphael_version=manifest.raphael_version,
+            phases=tuple(records),
+        )
 
     records: list[Mapping[str, Any]] = []
+    snapshot_complete = False
     for phase in UPGRADE_PHASES:
         try:
             raw = host.run_phase(phase, manifest)
@@ -128,6 +156,17 @@ def run_upgrade_transaction(
             record.setdefault("phase", phase)
             record.setdefault("status", "passed")
             records.append(record)
+            if record.get("status") != "passed":
+                return _failed_phase_report(
+                    host,
+                    snapshot_id=snapshot_id,
+                    manifest=manifest,
+                    records=records,
+                    failed_phase=phase,
+                    snapshot_complete=snapshot_complete,
+                )
+            if phase == "snapshot":
+                snapshot_complete = True
         except Exception as exc:
             records.append(
                 {
@@ -136,12 +175,13 @@ def run_upgrade_transaction(
                     "error_class": type(exc).__name__,
                 }
             )
-            return _rollback_after_failure(
+            return _failed_phase_report(
                 host,
                 snapshot_id=snapshot_id,
                 manifest=manifest,
                 records=records,
                 failed_phase=phase,
+                snapshot_complete=snapshot_complete,
             )
     return UpgradeReport(
         status="upgraded",
@@ -150,14 +190,24 @@ def run_upgrade_transaction(
     )
 
 
-def _rollback_after_failure(
+def _failed_phase_report(
     host: UpgradeHost,
     *,
     snapshot_id: str,
     manifest: UpgradeManifest,
     records: list[Mapping[str, Any]],
     failed_phase: str,
+    snapshot_complete: bool,
 ) -> UpgradeReport:
+    if not snapshot_complete:
+        return UpgradeReport(
+            status="blocked",
+            raphael_version=manifest.raphael_version,
+            phases=tuple(records),
+            failure_class=f"{failed_phase}_failed",
+            rollback_status="not_available",
+            next_action="Fix the pre-snapshot failure and retry; runtime was not activated.",
+        )
     try:
         host.rollback(snapshot_id)
     except Exception as exc:
@@ -187,11 +237,14 @@ def _validate_upgrade(
 ) -> str:
     if hashlib.sha256(payload).hexdigest() != manifest.payload_sha256:
         return "payload_digest_mismatch"
+    current = current_version_contract()
+    if manifest.runtime_api != current.runtime_api or manifest.state_schema != current.state_schema:
+        return "incompatible_runtime"
     try:
         manifest.version_contract().assert_compatible(
             hermes_version=hermes_version,
-            runtime_api=manifest.runtime_api,
-            state_schema=manifest.state_schema,
+            runtime_api=current.runtime_api,
+            state_schema=current.state_schema,
         )
     except RaphaelCompatibilityError:
         return "incompatible_runtime"

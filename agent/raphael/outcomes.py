@@ -15,7 +15,10 @@ from agent.raphael.state import get_raphael_state_dir, raphael_state_lock
 _CONFIDENCE_SOURCES = frozenset({"heuristic", "planner", "calibrated"})
 _RISKS = frozenset({"R0", "R1", "R2", "R3"})
 _COSTS = frozenset({"low", "medium", "high"})
-_PRIVATE_PATH_RE = re.compile(r"(?:/Users|/private/tmp|/private/var|/tmp)/[^\s]+")
+_PRIVATE_PATH_RE = re.compile(r"(?:/Users|/private/tmp|/private/var|/var/folders|/tmp)/[^\s]+")
+_SECRET_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{3,}|xox[baprs]-[A-Za-z0-9_-]{3,}|gh[pousr]_[A-Za-z0-9_-]{3,})\b"
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,7 @@ class StrategyCandidate:
     cost: str
     risk: str
     reversible: bool
+    calibration_samples: int = 0
 
     def __post_init__(self) -> None:
         if not str(self.strategy).strip():
@@ -41,6 +45,14 @@ class StrategyCandidate:
             raise ValueError("risk must be R0, R1, R2, or R3")
         if not isinstance(self.reversible, bool):
             raise ValueError("reversible must be boolean")
+        if (
+            isinstance(self.calibration_samples, bool)
+            or not isinstance(self.calibration_samples, int)
+            or self.calibration_samples < 0
+        ):
+            raise ValueError("calibration_samples must be a non-negative integer")
+        if self.confidence_source == "calibrated" and self.calibration_samples < 20:
+            raise ValueError("calibration_samples must be at least 20 for calibrated confidence")
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> "StrategyCandidate":
@@ -52,6 +64,7 @@ class StrategyCandidate:
             cost=payload.get("cost"),
             risk=payload.get("risk"),
             reversible=payload.get("reversible"),
+            calibration_samples=payload.get("calibration_samples", 0),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -63,6 +76,7 @@ class StrategyCandidate:
             "cost": self.cost,
             "risk": self.risk,
             "reversible": self.reversible,
+            "calibration_samples": self.calibration_samples,
         }
 
 
@@ -131,7 +145,7 @@ def read_outcomes(*, limit: int = 500) -> list[dict[str, Any]]:
                 payload = json.loads(line)
             except (TypeError, ValueError):
                 continue
-            if isinstance(payload, dict):
+            if isinstance(payload, dict) and _valid_outcome_record(payload):
                 records.append(payload)
     return records
 
@@ -192,8 +206,26 @@ def _sanitize_metadata(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_sanitize_metadata(item) for item in value]
     if isinstance(value, str):
-        return _PRIVATE_PATH_RE.sub("[private-path]", value)
+        return _SECRET_RE.sub("[redacted]", _PRIVATE_PATH_RE.sub("[private-path]", value))
     return value
+
+
+def _valid_outcome_record(payload: Mapping[str, Any]) -> bool:
+    if payload.get("schema_version") != "raphael.decision_outcome.v1":
+        return False
+    if not all(isinstance(payload.get(key), str) for key in ("outcome_id", "turn_id", "mission_id")):
+        return False
+    if not payload.get("outcome_id") or not payload.get("turn_id"):
+        return False
+    if not all(isinstance(payload.get(key), bool) for key in ("completed", "corrected", "reopened", "proof_valid")):
+        return False
+    for key in ("latency_ms", "cost_units"):
+        value = payload.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if not math.isfinite(float(value)) or float(value) < 0:
+            return False
+    return isinstance(payload.get("metadata"), Mapping)
 
 
 __all__ = [
