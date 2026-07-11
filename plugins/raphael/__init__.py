@@ -1,17 +1,21 @@
 from __future__ import annotations
 
-from hermes_cli.config import cfg_get, load_config, read_raw_config
-from hermes_cli.raphael_cmd import (
+from agent.raphael.runtime_api import (
+    build_raphael_observation_context,
+    cfg_get,
+    collect_curator_health,
     disable_raphael_mode,
     enable_raphael_mode,
+    load_config,
+    raphael_effective_enabled,
     raphael_setup_doctor,
+    read_evolution_records,
+    read_raw_config,
+    read_state,
+    render_skill_summary,
+    render_status,
+    summarize_skill_usage,
 )
-from agent.raphael.config import raphael_effective_enabled
-from agent.raphael.evolution import read_evolution_records
-from agent.raphael.observer import build_raphael_observation_context
-from agent.raphael.skill_trace import render_skill_summary, summarize_skill_usage
-from agent.raphael.state import read_state
-from agent.raphael.status import collect_curator_health, render_status
 
 _DISABLED_MESSAGE = (
     "Raphael mode is disabled. Use /raphael-enable or `hermes raphael enable` "

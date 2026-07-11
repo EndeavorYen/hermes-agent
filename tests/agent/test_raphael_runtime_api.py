@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+
+
+def test_current_version_contract_is_compatible_with_this_runtime():
+    from agent.raphael.runtime_api import current_version_contract
+
+    contract = current_version_contract()
+
+    assert contract.raphael_version == "1.0.0"
+    assert contract.runtime_api == 1
+    assert contract.state_schema == 2
+    assert contract.assert_compatible(
+        hermes_version="2026.7.7.2",
+        runtime_api=1,
+        state_schema=2,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"runtime_api": 2}, "runtime API"),
+        ({"state_schema": 3}, "state schema"),
+        ({"hermes_version": "2026.8.0"}, "Hermes version"),
+    ],
+)
+def test_version_contract_rejects_incompatible_runtime(kwargs, message):
+    from agent.raphael.runtime_api import RaphaelCompatibilityError
+    from agent.raphael.runtime_api import current_version_contract
+
+    values = {
+        "hermes_version": "2026.7.7.2",
+        "runtime_api": 1,
+        "state_schema": 2,
+        **kwargs,
+    }
+
+    with pytest.raises(RaphaelCompatibilityError, match=message):
+        current_version_contract().assert_compatible(**values)
+
+
+def test_bundled_plugin_imports_only_the_public_runtime_facade():
+    plugin_path = Path(__file__).parents[2] / "plugins" / "raphael" / "__init__.py"
+    tree = ast.parse(plugin_path.read_text(encoding="utf-8"))
+    private_imports = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith(("agent.", "hermes_cli.")):
+                private_imports.append(node.module)
+
+    assert private_imports == ["agent.raphael.runtime_api"]
