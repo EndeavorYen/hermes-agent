@@ -38,6 +38,25 @@ def build_raphael_parser(subparsers, *, cmd_raphael: Callable) -> None:
     sub.add_parser("disable", help="Disable Raphael mode but keep commands available")
     sub.add_parser("uninstall", help="Disable Raphael mode and disable the plugin")
     sub.add_parser("reset", help="Alias for uninstall")
+    upgrade = sub.add_parser(
+        "upgrade",
+        help="Run the fail-closed Raphael Edition upgrade transaction",
+    )
+    upgrade_mode = upgrade.add_mutually_exclusive_group()
+    upgrade_mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Check version and runtime compatibility without changing state",
+    )
+    upgrade_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate the complete upgrade plan without changing state",
+    )
+    upgrade.add_argument("--manifest", default="")
+    upgrade.add_argument("--payload", default="")
+    sub.add_parser("rollback", help="Restore the most recent Raphael snapshot")
+    sub.add_parser("version", help="Show Raphael and runtime API versions")
     proposal = sub.add_parser(
         "proposal",
         help="Approve or reject a pending Raphael evolution proposal",

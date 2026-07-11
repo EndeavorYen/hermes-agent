@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import copy
+from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -232,6 +234,19 @@ def raphael_command(args: Any) -> int:
     if action == "status":
         print(render_lifecycle_status())
         return 0
+    if action == "version":
+        from agent.raphael.runtime_api import current_version_contract
+
+        contract = current_version_contract()
+        print(f"Raphael Edition {contract.raphael_version}")
+        print(f"Runtime API: {contract.runtime_api}")
+        print(f"State schema: {contract.state_schema}")
+        print(f"Requires Hermes: {contract.requires_hermes}")
+        return 0
+    if action == "upgrade":
+        return _upgrade_command(args)
+    if action == "rollback":
+        return _rollback_command()
     if action == "readiness":
         report = build_readiness_report(args)
         if getattr(args, "gate_output", ""):
@@ -257,6 +272,88 @@ def raphael_command(args: Any) -> int:
         "[install|enable|disable|status|readiness|media-readiness|release-gate|uninstall|proposal]"
     )
     return 2
+
+
+def _upgrade_command(args: Any) -> int:
+    from agent.raphael.runtime_api import current_version_contract
+    from agent.raphael.upgrade import UpgradeManifest, run_upgrade_transaction
+    from hermes_cli.raphael_upgrade_host import LocalRaphaelUpgradeHost
+
+    contract = current_version_contract()
+    manifest_path = str(getattr(args, "manifest", "") or "").strip()
+    payload_path = str(getattr(args, "payload", "") or "").strip()
+    if manifest_path:
+        try:
+            manifest = UpgradeManifest.from_mapping(
+                json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+            )
+            if not payload_path:
+                raise ValueError("--payload is required with --manifest")
+            payload = Path(payload_path).read_bytes()
+        except Exception as exc:
+            print(f"Upgrade status: blocked\nFailure class: invalid_release_input\n{exc}")
+            return 1
+    else:
+        payload = f"raphael-edition:{contract.raphael_version}".encode("utf-8")
+        manifest = UpgradeManifest(
+            raphael_version=contract.raphael_version,
+            runtime_api=contract.runtime_api,
+            requires_hermes=contract.requires_hermes,
+            state_schema=contract.state_schema,
+            payload_sha256=hashlib.sha256(payload).hexdigest(),
+        )
+    snapshot_id = datetime.now(timezone.utc).strftime("upgrade-%Y%m%dT%H%M%S%fZ")
+    host = LocalRaphaelUpgradeHost(get_hermes_home(), snapshot_id=snapshot_id)
+    report = run_upgrade_transaction(
+        manifest,
+        payload=payload,
+        host=host,
+        hermes_version="2026.7.7.2",
+        snapshot_id=snapshot_id,
+        dry_run=getattr(args, "dry_run", False) is True,
+        check_only=getattr(args, "check", False) is True,
+    )
+    print(f"Upgrade status: {report.status}")
+    print(f"Raphael: {report.raphael_version}")
+    if report.failure_class:
+        print(f"Failure class: {report.failure_class}")
+    if report.rollback_status != "not_required":
+        print(f"Rollback: {report.rollback_status}")
+    if report.next_action:
+        print(f"Next action: {report.next_action}")
+    return 0 if report.status in {"compatible", "dry_run_ready", "upgraded"} else 1
+
+
+def _rollback_command() -> int:
+    from hermes_cli.raphael_upgrade_host import LocalRaphaelUpgradeHost
+
+    snapshots_dir = get_hermes_home() / "raphael" / "snapshots"
+    snapshots = sorted(
+        (
+            path
+            for path in snapshots_dir.iterdir()
+            if path.is_dir() and (path / "snapshot.json").is_file()
+        ),
+        key=lambda path: path.stat().st_mtime_ns,
+        reverse=True,
+    ) if snapshots_dir.is_dir() else []
+    if not snapshots:
+        print("Rollback status: blocked\nFailure class: snapshot_not_found")
+        return 1
+    snapshot_id = snapshots[0].name
+    try:
+        LocalRaphaelUpgradeHost(
+            get_hermes_home(), snapshot_id=snapshot_id
+        ).rollback(snapshot_id)
+    except Exception as exc:
+        print(
+            "Rollback status: failed\n"
+            f"Failure class: {type(exc).__name__}\n"
+            f"Next action: Manual recovery required: {exc}"
+        )
+        return 1
+    print(f"Rollback status: passed\nSnapshot: {snapshot_id}")
+    return 0
 
 
 def build_readiness_report(args: Any):

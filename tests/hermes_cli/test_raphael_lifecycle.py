@@ -237,6 +237,95 @@ def test_raphael_parser_registers_lifecycle_actions():
     assert args.func(args) is args
 
 
+def test_raphael_parser_registers_upgrade_transaction_actions():
+    from hermes_cli._parser import build_top_level_parser
+    from hermes_cli.subcommands.raphael import build_raphael_parser
+
+    parser, subparsers, _chat_parser = build_top_level_parser()
+
+    def _dispatch(args):
+        return args
+
+    build_raphael_parser(subparsers, cmd_raphael=_dispatch)
+
+    upgrade = parser.parse_args(["raphael", "upgrade", "--dry-run"])
+    rollback = parser.parse_args(["raphael", "rollback"])
+    version = parser.parse_args(["raphael", "version"])
+
+    assert upgrade.raphael_action == "upgrade"
+    assert upgrade.dry_run is True
+    assert upgrade.check is False
+    assert rollback.raphael_action == "rollback"
+    assert version.raphael_action == "version"
+
+
+def test_raphael_version_command_reports_public_contract(capsys):
+    from hermes_cli.raphael_lifecycle import raphael_command
+
+    exit_code = raphael_command(Namespace(raphael_action="version"))
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "Raphael Edition 1.0.0" in out
+    assert "Runtime API: 1" in out
+    assert "State schema: 2" in out
+
+
+def test_raphael_upgrade_check_is_non_mutating(monkeypatch, tmp_path, capsys):
+    from hermes_cli.raphael_lifecycle import raphael_command
+
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    exit_code = raphael_command(
+        Namespace(
+            raphael_action="upgrade",
+            check=True,
+            dry_run=False,
+            manifest="",
+            payload="",
+        )
+    )
+
+    assert exit_code == 0
+    assert "Upgrade status: compatible" in capsys.readouterr().out
+    assert not (home / "config.yaml").exists()
+    assert not (home / "raphael").exists()
+
+
+def test_raphael_rollback_restores_latest_snapshot(
+    monkeypatch, tmp_path, capsys
+):
+    from agent.raphael.upgrade import UpgradeManifest
+    from hermes_cli.raphael_lifecycle import raphael_command
+    from hermes_cli.raphael_upgrade_host import LocalRaphaelUpgradeHost
+
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _write_config(home, {"model": {"default": "gpt-5.6-sol"}})
+    manifest = UpgradeManifest(
+        raphael_version="1.0.0",
+        runtime_api=1,
+        requires_hermes=">=2026.7.7.2,<2026.8",
+        state_schema=2,
+        payload_sha256="0" * 64,
+    )
+    host = LocalRaphaelUpgradeHost(
+        home, snapshot_id="upgrade-1", restart_gateway=lambda: None
+    )
+    host.run_phase("snapshot", manifest)
+    _write_config(home, {"model": {"default": "broken"}})
+    monkeypatch.setattr(
+        "hermes_cli.raphael_upgrade_host._restart_launchd_gateway", lambda: None
+    )
+
+    exit_code = raphael_command(Namespace(raphael_action="rollback"))
+
+    assert exit_code == 0
+    assert "Rollback status: passed" in capsys.readouterr().out
+    assert _read_config(home)["model"]["default"] == "gpt-5.6-sol"
+
+
 def test_raphael_parser_registers_proposal_approval_actions():
     from hermes_cli._parser import build_top_level_parser
     from hermes_cli.subcommands.raphael import build_raphael_parser
