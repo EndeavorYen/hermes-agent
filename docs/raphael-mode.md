@@ -78,7 +78,9 @@ restart guarantee instead of presenting the process as service-managed.
 - `hermes raphael upgrade --check` / `--dry-run`: verify compatibility or the
   full plan without changing runtime state.
 - `hermes raphael rollback`: restore the newest Raphael-owned snapshot and
-  restart the restored gateway.
+  restart the restored gateway. If files are restored but the gateway cannot
+  be restarted or verified, it reports `restored_unverified` instead of
+  claiming that filesystem recovery failed.
 - `hermes raphael version`: show the Raphael, runtime API, state schema, and
   Hermes compatibility contract.
 - `/raphael-status` or `hermes raphael status`: canonical mission, decision,
@@ -108,7 +110,10 @@ labelled heuristic; it is not presented as empirically calibrated. A local,
 privacy-safe outcome ledger supports later completion, correction, reopen,
 proof, latency, and cost evaluation.
 
-The Opportunity Engine is shadow-only in this release. It may record stale
-missions, resolved blockers, recurring failures, and runtime anomalies, but it
-has no executor or notifier surface. Cron mutation, tool installation, and
-public delivery remain disabled unless separately authorized.
+The Opportunity Engine is shadow-only in this release. Its live plugin scan may
+record stale missions, resolved blockers, recurring failures, sufficient
+evidence, runtime anomalies, and low-risk preparation candidates. The same scan
+maintains the privacy-safe goal graph, pauses prior goals when focus changes,
+and detects blocker resolution across mission transitions. It has no executor
+or notifier surface. Cron mutation, tool installation, and public delivery
+remain disabled unless separately authorized.

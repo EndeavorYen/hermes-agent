@@ -41,11 +41,11 @@ class GoalNode:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "goal_id": self.goal_id,
+            "goal_id": _safe_key(self.goal_id),
             "summary": _sanitize_text(self.summary),
             "status": self.status,
-            "dependencies": list(self.dependencies),
-            "blocker_ids": list(self.blocker_ids),
+            "dependencies": [_safe_key(item) for item in self.dependencies],
+            "blocker_ids": [_safe_key(item) for item in self.blocker_ids],
             "deadline": self.deadline.isoformat() if self.deadline else None,
         }
 
@@ -126,6 +126,8 @@ def detect_opportunities(
     prior_records: Sequence[Mapping[str, Any]],
     policy: OpportunityPolicy,
     now: datetime | None = None,
+    sufficient_evidence: Sequence[str] = (),
+    preparation_candidates: Sequence[str] = (),
 ) -> tuple[Opportunity, ...]:
     observed_at = _ensure_utc(now or datetime.now(timezone.utc))
     specs: list[tuple[str, str, str, str, float, float]] = []
@@ -145,6 +147,12 @@ def detect_opportunities(
     for anomaly in runtime_anomalies:
         key = _safe_key(anomaly)
         specs.append(("runtime_anomaly", key, f"Runtime anomaly: {anomaly}", "check_runtime_status", 0.68, 0.86))
+    for evidence in sufficient_evidence:
+        key = _safe_key(evidence)
+        specs.append(("sufficient_evidence", key, f"Sufficient evidence: {evidence}", "prepare_proof_review", 0.78, 0.8))
+    for candidate in preparation_candidates:
+        key = _safe_key(candidate)
+        specs.append(("low_risk_preparation", key, f"Preparation candidate: {candidate}", "prepare_next_action", 0.7, 0.72))
 
     recent = _recent_dedupe_keys(prior_records, observed_at, policy.cooldown_seconds)
     opportunities = []
@@ -153,7 +161,7 @@ def detect_opportunities(
         if dedupe_key in recent:
             continue
         digest = hashlib.sha256(f"{dedupe_key}|{observed_at.isoformat()}".encode()).hexdigest()[:16]
-        risk = "R2" if kind == "recurring_failure" else "R1"
+        risk = "R2" if kind in {"recurring_failure", "low_risk_preparation"} else "R1"
         opportunities.append(
             Opportunity(
                 opportunity_id=f"opportunity-{digest}",
@@ -276,6 +284,8 @@ def scan_shadow_opportunities(
         expiry_seconds=_non_negative_int(raw_policy.get("expiry_seconds"), 86400),
     )
     failure_counts: dict[str, int] = {}
+    resolved_blockers: list[str] = []
+    runtime_anomalies: list[str] = []
     for record in evolution_records:
         if not isinstance(record, Mapping):
             continue
@@ -284,18 +294,105 @@ def scan_shadow_opportunities(
         key = str(metadata.get("failure_cluster_id") or "").strip()
         if key:
             failure_counts[key] = failure_counts.get(key, 0) + 1
+        resolved_blockers.extend(_string_values(metadata.get("resolved_blockers")))
+        resolved_blockers.extend(_string_values(metadata.get("resolved_blocker")))
+        runtime_anomalies.extend(_string_values(metadata.get("runtime_anomalies")))
+        runtime_anomalies.extend(_string_values(metadata.get("runtime_anomaly")))
+    resolved_blockers.extend(_write_active_goal_graph(active_mission))
+    evidence = (
+        _string_values(active_mission.get("last_evidence"))
+        if isinstance(active_mission, Mapping)
+        and str(active_mission.get("proof_status") or "") not in {"passed", "complete"}
+        else ()
+    )
+    preparation = ()
+    if isinstance(active_mission, Mapping):
+        next_action = str(active_mission.get("next_action") or "").strip()
+        if next_action and str(active_mission.get("phase") or "") in {"paused", "blocked"}:
+            preparation = (next_action,)
     prior = read_opportunity_records()
     opportunities = detect_opportunities(
         active_mission=active_mission,
-        resolved_blockers=(),
+        resolved_blockers=tuple(dict.fromkeys(resolved_blockers)),
         recurring_failures=failure_counts,
-        runtime_anomalies=(),
+        runtime_anomalies=tuple(dict.fromkeys(runtime_anomalies)),
         prior_records=prior,
         policy=policy,
         now=now,
+        sufficient_evidence=evidence,
+        preparation_candidates=preparation,
     )
     record_shadow_opportunities(opportunities, policy=policy)
     return opportunities
+
+
+def _write_active_goal_graph(
+    active_mission: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    previous = list(read_goal_graph())
+    if not isinstance(active_mission, Mapping):
+        paused = tuple(_paused_goal(node) for node in previous)
+        write_goal_graph(paused)
+        return ()
+    phase = str(active_mission.get("phase") or "").strip().lower()
+    proof_status = str(active_mission.get("proof_status") or "").strip().lower()
+    blockers = _string_values(active_mission.get("blockers"))
+    if proof_status in {"passed", "complete"}:
+        status = "completed"
+    elif phase == "paused":
+        status = "paused"
+    elif blockers or phase == "blocked":
+        status = "blocked"
+    else:
+        status = "active"
+    goal_id = _safe_key(active_mission.get("mission_id") or "active")
+    blocker_ids = tuple(_safe_key(item) for item in blockers)
+    prior_current = next(
+        (node for node in previous if node.goal_id == goal_id), None
+    )
+    resolved = (
+        tuple(item for item in prior_current.blocker_ids if item not in blocker_ids)
+        if prior_current is not None
+        else ()
+    )
+    current = GoalNode(
+        goal_id=goal_id,
+        summary=str(active_mission.get("goal") or "Active mission"),
+        status=status,
+        dependencies=tuple(
+            _safe_key(item)
+            for item in _string_values(active_mission.get("dependencies"))
+        ),
+        blocker_ids=blocker_ids,
+        deadline=_parse_datetime(active_mission.get("deadline")),
+    )
+    retained = tuple(
+        _paused_goal(node) for node in previous if node.goal_id != goal_id
+    )[:49]
+    write_goal_graph((current, *retained))
+    return resolved
+
+
+def _paused_goal(node: GoalNode) -> GoalNode:
+    if node.status != "active":
+        return node
+    return GoalNode(
+        goal_id=node.goal_id,
+        summary=node.summary,
+        status="paused",
+        dependencies=node.dependencies,
+        blocker_ids=node.blocker_ids,
+        deadline=node.deadline,
+    )
+
+
+def _string_values(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        text = value.strip()
+        return (text,) if text else ()
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    return ()
 
 
 def _recent_dedupe_keys(records, now: datetime, cooldown_seconds: int) -> set[str]:

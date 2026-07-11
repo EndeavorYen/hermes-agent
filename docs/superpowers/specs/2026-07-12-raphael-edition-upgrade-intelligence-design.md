@@ -62,6 +62,10 @@ defined v1 responsibility.
 The phases are `preflight`, `resolve`, `stage`, `snapshot`, `migrate`,
 `activate`, `verify`, and `commit`. A failed phase enters `rollback`; rollback
 failure is reported distinctly and never presented as a successful recovery.
+Config and Raphael state restore as one consistency boundary: a prepare or
+swap failure restores the pre-rollback live pair. A completed filesystem
+restore whose gateway restart or smoke fails is reported as
+`restored_unverified`, not as destructive restore failure.
 
 ## Decision Intelligence
 

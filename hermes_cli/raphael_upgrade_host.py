@@ -87,14 +87,25 @@ class LocalRaphaelUpgradeHost:
             if not metadata_path.is_file():
                 raise RuntimeError(f"snapshot not found: {self.snapshot_id}")
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            self._restore_config(metadata)
-
             replacement = self._prepare_state_restore()
-            self._swap_raphael_state(replacement)
+            live_config = self._capture_live_config()
+            try:
+                self._restore_config(metadata)
+                self._swap_raphael_state(replacement)
+            except Exception:
+                self._restore_captured_config(live_config)
+                raise
             replacement = None
             previous_pid = _gateway_pid()
-            self._restart_gateway()
-            self._smoke(previous_pid)
+            try:
+                self._restart_gateway()
+                self._smoke(previous_pid)
+            except Exception as exc:
+                return {
+                    "status": "restored_unverified",
+                    "snapshot_id": self.snapshot_id,
+                    "failure_class": type(exc).__name__,
+                }
             return {"status": "passed", "snapshot_id": self.snapshot_id}
         finally:
             if replacement is not None and replacement.exists():
@@ -178,6 +189,34 @@ class LocalRaphaelUpgradeHost:
             if staged_config.exists():
                 staged_config.unlink()
 
+    def _capture_live_config(self) -> tuple[bytes | None, int | None]:
+        config_path = self.hermes_home / "config.yaml"
+        if not config_path.is_file():
+            return None, None
+        return config_path.read_bytes(), config_path.stat().st_mode
+
+    def _restore_captured_config(
+        self, captured: tuple[bytes | None, int | None]
+    ) -> None:
+        content, mode = captured
+        config_path = self.hermes_home / "config.yaml"
+        if content is None:
+            if config_path.exists():
+                config_path.unlink()
+            return
+        with tempfile.NamedTemporaryFile(
+            prefix=".config-revert-", dir=self.hermes_home, delete=False
+        ) as stream:
+            stream.write(content)
+            reverted_config = Path(stream.name)
+        try:
+            if mode is not None:
+                reverted_config.chmod(mode)
+            reverted_config.replace(config_path)
+        finally:
+            if reverted_config.exists():
+                reverted_config.unlink()
+
     def _swap_raphael_state(self, replacement: Path) -> None:
         raphael_home = self.hermes_home / "raphael"
         backup_live = Path(
@@ -206,7 +245,7 @@ class LocalRaphaelUpgradeHost:
             elif backup_live.exists():
                 backup_live.replace(raphael_home)
             raise
-        shutil.rmtree(backup_live)
+        shutil.rmtree(backup_live, ignore_errors=True)
 
     def _write_version_marker(self, manifest: UpgradeManifest) -> None:
         raphael_home = self.hermes_home / "raphael"

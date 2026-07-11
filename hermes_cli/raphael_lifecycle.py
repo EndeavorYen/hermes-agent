@@ -293,7 +293,11 @@ def _upgrade_command(args: Any) -> int:
                 raise ValueError("--payload is required with --manifest")
             payload = Path(payload_path).read_bytes()
         except Exception as exc:
-            print(f"Upgrade status: blocked\nFailure class: invalid_release_input\n{exc}")
+            print(
+                "Upgrade status: blocked\n"
+                "Failure class: invalid_release_input\n"
+                f"Error class: {type(exc).__name__}"
+            )
             return 1
     else:
         payload = json.dumps(
@@ -359,14 +363,21 @@ def _rollback_command() -> int:
         return 1
     snapshot_id = snapshots[0].name
     try:
-        LocalRaphaelUpgradeHost(
+        result = LocalRaphaelUpgradeHost(
             get_hermes_home(), snapshot_id=snapshot_id
         ).rollback(snapshot_id)
     except Exception as exc:
         print(
             "Rollback status: failed\n"
             f"Failure class: {type(exc).__name__}\n"
-            f"Next action: Manual recovery required: {exc}"
+            "Next action: Manual recovery required; inspect the local snapshot."
+        )
+        return 1
+    if result.get("status") != "passed":
+        print(
+            "Rollback status: restored_unverified\n"
+            f"Snapshot: {snapshot_id}\n"
+            "Next action: Restart and verify the gateway."
         )
         return 1
     print(f"Rollback status: passed\nSnapshot: {snapshot_id}")

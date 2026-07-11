@@ -99,7 +99,21 @@ def test_check_only_validates_without_host_mutation():
     )
 
     assert report.status == "compatible"
-    assert host.calls == []
+    assert host.calls == ["check:preflight"]
+
+
+def test_check_only_fails_closed_when_platform_preflight_fails():
+    from agent.raphael.upgrade import run_upgrade_transaction
+
+    report = run_upgrade_transaction(
+        _manifest(), payload=b"raphael-edition",
+        host=FakeHost(fail_phase="preflight"),
+        hermes_version="2026.7.7.2", snapshot_id="snapshot-check",
+        check_only=True,
+    )
+
+    assert report.status == "blocked"
+    assert report.failure_class == "check_preflight_failed"
 
 
 def test_upgrade_rejects_digest_mismatch_before_host_mutation():
@@ -186,6 +200,24 @@ def test_rollback_failure_report_does_not_persist_secret_exception_text():
     assert report["status"] == "rollback_failed"
     assert "sk-live-secret" not in str(report)
     assert "/var/folders" not in str(report)
+
+
+def test_restored_but_unverified_rollback_is_not_reported_as_manual_recovery():
+    from agent.raphael.upgrade import run_upgrade_transaction
+
+    class RestoredUnverifiedHost(FakeHost):
+        def rollback(self, snapshot_id):
+            return {"status": "restored_unverified", "failure_class": "RuntimeError"}
+
+    report = run_upgrade_transaction(
+        _manifest(), payload=b"raphael-edition",
+        host=RestoredUnverifiedHost(fail_phase="activate"),
+        hermes_version="2026.7.7.2", snapshot_id="snapshot-unverified",
+    )
+
+    assert report.status == "rollback_unverified"
+    assert report.rollback_status == "restored_unverified"
+    assert report.next_action == "Snapshot restored; restart and verify the gateway."
 
 
 def test_manifest_runtime_api_and_state_schema_are_checked_against_live_runtime():

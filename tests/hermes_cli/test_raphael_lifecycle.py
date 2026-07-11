@@ -385,6 +385,49 @@ def test_raphael_rollback_restores_latest_snapshot(
     assert _read_config(home)["model"]["default"] == "gpt-5.6-sol"
 
 
+def test_raphael_upgrade_and_rollback_cli_never_print_raw_exception_text(
+    monkeypatch, tmp_path, capsys
+):
+    from hermes_cli.raphael_lifecycle import raphael_command
+
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    missing_manifest = "/var/folders/private/sk-live-secret/manifest.json"
+
+    exit_code = raphael_command(
+        Namespace(
+            raphael_action="upgrade", check=False, dry_run=False,
+            manifest=missing_manifest, payload="",
+        )
+    )
+    output = capsys.readouterr().out
+
+    assert exit_code == 1
+    assert "invalid_release_input" in output
+    assert "/var/folders" not in output
+    assert "sk-live-secret" not in output
+
+    snapshot = home / "raphael" / "snapshots" / "snapshot-secret"
+    snapshot.mkdir(parents=True)
+    (snapshot / "snapshot.json").write_text("{}", encoding="utf-8")
+
+    def secret_rollback(_self, _snapshot_id):
+        raise RuntimeError("sk-live-secret at /var/folders/private/state")
+
+    monkeypatch.setattr(
+        "hermes_cli.raphael_upgrade_host.LocalRaphaelUpgradeHost.rollback",
+        secret_rollback,
+    )
+
+    exit_code = raphael_command(Namespace(raphael_action="rollback"))
+    output = capsys.readouterr().out
+
+    assert exit_code == 1
+    assert "Rollback status: failed" in output
+    assert "/var/folders" not in output
+    assert "sk-live-secret" not in output
+
+
 def test_raphael_upgrade_persists_privacy_safe_transaction_report(
     monkeypatch, tmp_path, capsys
 ):

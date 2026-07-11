@@ -106,8 +106,8 @@ def test_goal_graph_round_trips_paused_dependencies(monkeypatch, tmp_path):
                 goal_id="goal-child",
                 summary="review /private/tmp/secret.patch",
                 status="paused",
-                dependencies=(),
-                blocker_ids=("approval",),
+                dependencies=("/var/folders/private/dependency",),
+                blocker_ids=("sk-live-secret",),
                 deadline=None,
             ),
         )
@@ -119,6 +119,8 @@ def test_goal_graph_round_trips_paused_dependencies(monkeypatch, tmp_path):
     assert graph[0].dependencies == ("goal-child",)
     assert graph[1].status == "paused"
     assert "/private/tmp" not in graph[1].summary
+    assert "/var/folders" not in str(graph[1])
+    assert "sk-live-secret" not in str(graph[1])
 
 
 def test_opportunity_health_excludes_expired_records():
@@ -172,3 +174,89 @@ def test_direct_opportunity_serialization_redacts_dedupe_key_and_action():
 
     assert "/var/folders" not in str(payload)
     assert "sk-live-secret" not in str(payload)
+
+
+def test_live_shadow_scan_wires_goal_graph_and_all_detector_inputs(
+    monkeypatch, tmp_path
+):
+    from agent.raphael.opportunity import read_goal_graph, scan_shadow_opportunities
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    active_mission = {
+        "mission_id": "mission-paused",
+        "goal": "resume release",
+        "phase": "paused",
+        "blockers": ["approval"],
+        "dependencies": ["mission-parent"],
+        "proof_status": "pending",
+        "last_evidence": ["focused_tests"],
+        "next_action": "prepare release notes",
+        "updated_at": NOW.isoformat(),
+    }
+    evolution_records = (
+        {
+            "metadata": {
+                "failure_cluster_id": "gateway:timeout",
+                "resolved_blockers": ["provider credential restored"],
+                "runtime_anomalies": ["gateway_pid_changed"],
+            }
+        },
+        {"metadata": {"failure_cluster_id": "gateway:timeout"}},
+    )
+
+    opportunities = scan_shadow_opportunities(
+        active_mission=active_mission,
+        evolution_records=evolution_records,
+        now=NOW,
+    )
+
+    assert {item.kind for item in opportunities} == {
+        "resolved_blocker",
+        "recurring_failure",
+        "runtime_anomaly",
+        "sufficient_evidence",
+        "low_risk_preparation",
+    }
+    graph = read_goal_graph()
+    assert len(graph) == 1
+    assert graph[0].goal_id == "mission-paused"
+    assert graph[0].status == "paused"
+    assert graph[0].dependencies == ("mission-parent",)
+    assert graph[0].blocker_ids == ("approval",)
+
+
+def test_live_shadow_scan_detects_blocker_resolution_and_pauses_prior_goal(
+    monkeypatch, tmp_path
+):
+    from agent.raphael.opportunity import read_goal_graph, scan_shadow_opportunities
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    first = {
+        "mission_id": "mission-first", "goal": "fix provider", "phase": "blocked",
+        "blockers": ["provider credential"], "proof_status": "blocked",
+        "last_evidence": [], "next_action": "wait for credential",
+        "updated_at": NOW.isoformat(),
+    }
+    scan_shadow_opportunities(
+        active_mission=first, evolution_records=(), now=NOW
+    )
+    resolved = {**first, "blockers": [], "phase": "active", "proof_status": "pending"}
+
+    opportunities = scan_shadow_opportunities(
+        active_mission=resolved, evolution_records=(),
+        now=NOW + timedelta(seconds=1),
+    )
+
+    assert "resolved_blocker" in {item.kind for item in opportunities}
+    second = {
+        **resolved, "mission_id": "mission-second", "goal": "ship release",
+    }
+    scan_shadow_opportunities(
+        active_mission=second, evolution_records=(),
+        now=NOW + timedelta(seconds=2),
+    )
+    graph = read_goal_graph()
+    assert [node.goal_id for node in graph[:2]] == [
+        "mission-second", "mission-first"
+    ]
+    assert graph[1].status == "paused"

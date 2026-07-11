@@ -330,6 +330,7 @@ def test_state_swap_failure_restores_pre_rollback_live_directory(
     from hermes_cli.raphael_upgrade_host import LocalRaphaelUpgradeHost
 
     home = tmp_path / "hermes"
+    _write_config(home, {"model": {"default": "snapshot-provider"}})
     durable = home / "raphael" / "durable"
     durable.mkdir(parents=True)
     (durable / "original.json").write_text("{}", encoding="utf-8")
@@ -339,6 +340,7 @@ def test_state_swap_failure_restores_pre_rollback_live_directory(
     )
     host.run_phase("stage", _manifest())
     host.run_phase("snapshot", _manifest())
+    _write_config(home, {"model": {"default": "live-provider"}})
     live_marker = home / "raphael" / "live-after-snapshot.json"
     live_marker.write_text("{}", encoding="utf-8")
     real_replace = Path.replace
@@ -355,7 +357,35 @@ def test_state_swap_failure_restores_pre_rollback_live_directory(
 
     assert live_marker.is_file()
     assert host.snapshot_dir.is_dir()
+    assert yaml.safe_load((home / "config.yaml").read_text()) == {
+        "model": {"default": "live-provider"}
+    }
     assert host._staging_dir is None
+
+
+def test_post_restore_gateway_failure_is_reported_as_restored_unverified(tmp_path):
+    from hermes_cli.raphael_upgrade_host import LocalRaphaelUpgradeHost
+
+    home = tmp_path / "hermes"
+    _write_config(home, {"model": {"default": "before"}})
+    host = LocalRaphaelUpgradeHost(
+        home, snapshot_id="snapshot-unverified", payload=_activation_payload(),
+        restart_gateway=lambda: (_ for _ in ()).throw(RuntimeError("restart")),
+        smoke=lambda _old_pid: None,
+    )
+    host.run_phase("snapshot", _manifest())
+    _write_config(home, {"model": {"default": "after"}})
+
+    result = host.rollback("snapshot-unverified")
+
+    assert result == {
+        "status": "restored_unverified",
+        "snapshot_id": "snapshot-unverified",
+        "failure_class": "RuntimeError",
+    }
+    assert yaml.safe_load((home / "config.yaml").read_text()) == {
+        "model": {"default": "before"}
+    }
 
 
 def _monotonic_counter():

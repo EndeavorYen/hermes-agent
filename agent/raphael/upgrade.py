@@ -123,7 +123,25 @@ def run_upgrade_transaction(
             next_action="Use a trusted Raphael release compatible with this runtime.",
         )
     if check_only:
-        return UpgradeReport(status="compatible", raphael_version=manifest.raphael_version)
+        try:
+            raw = host.check_phase("preflight", manifest)
+            record = dict(raw) if isinstance(raw, Mapping) else {}
+            record.setdefault("phase", "preflight")
+            record.setdefault("status", "passed")
+            if record.get("status") != "passed":
+                raise RuntimeError("preflight check did not pass")
+        except Exception:
+            return UpgradeReport(
+                status="blocked",
+                raphael_version=manifest.raphael_version,
+                failure_class="check_preflight_failed",
+                next_action="Run Raphael Edition on a supported host runtime.",
+            )
+        return UpgradeReport(
+            status="compatible",
+            raphael_version=manifest.raphael_version,
+            phases=(record,),
+        )
     if dry_run:
         records: list[Mapping[str, Any]] = []
         for phase in UPGRADE_PHASES:
@@ -219,7 +237,7 @@ def _failed_phase_report(
             ),
         )
     try:
-        host.rollback(snapshot_id)
+        rollback_result = host.rollback(snapshot_id)
     except Exception as exc:
         return UpgradeReport(
             status="rollback_failed",
@@ -228,6 +246,15 @@ def _failed_phase_report(
             failure_class=f"{failed_phase}_failed",
             rollback_status="failed",
             next_action=f"Manual recovery required: {type(exc).__name__}.",
+        )
+    if rollback_result.get("status") != "passed":
+        return UpgradeReport(
+            status="rollback_unverified",
+            raphael_version=manifest.raphael_version,
+            phases=tuple(records),
+            failure_class=f"{failed_phase}_failed",
+            rollback_status="restored_unverified",
+            next_action="Snapshot restored; restart and verify the gateway.",
         )
     return UpgradeReport(
         status="rolled_back",
