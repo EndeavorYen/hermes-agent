@@ -995,3 +995,22 @@ def test_render_status_humanizes_remaining_legacy_status_surface_text():
     assert "focused tests plus runtime or LLM smoke evidence" not in output
     assert "Raphael background review outcome." not in output
     assert "理由：none" not in output
+
+
+def test_render_status_reports_shadow_opportunity_health():
+    output = render_status(
+        _state(),
+        now=NOW,
+        opportunity_health={
+            "mode": "shadow",
+            "recorded": 3,
+            "executed": 0,
+            "notified": 0,
+        },
+    )
+
+    assert "Opportunity Engine:" in output
+    assert "Mode: shadow" in output
+    assert "Recorded: 3" in output
+    assert "Executed: 0" in output
+    assert "Notified: 0" in output

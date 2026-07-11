@@ -1,0 +1,286 @@
+"""Governed, shadow-only opportunity detection for Raphael."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import re
+from typing import Any
+
+from agent.raphael.state import get_raphael_state_dir, raphael_state_lock
+from utils import atomic_json_write
+
+_GOAL_STATUSES = frozenset({"active", "paused", "blocked", "completed"})
+_PRIVATE_PATH_RE = re.compile(r"(?:/Users|/private/tmp|/private/var|/tmp)/[^\s]+")
+
+
+@dataclass(frozen=True)
+class GoalNode:
+    goal_id: str
+    summary: str
+    status: str
+    dependencies: tuple[str, ...]
+    blocker_ids: tuple[str, ...]
+    deadline: datetime | None
+
+    def __post_init__(self) -> None:
+        if not self.goal_id.strip():
+            raise ValueError("goal_id must not be empty")
+        if self.status not in _GOAL_STATUSES:
+            raise ValueError("status must be active, paused, blocked, or completed")
+        object.__setattr__(self, "dependencies", tuple(self.dependencies))
+        object.__setattr__(self, "blocker_ids", tuple(self.blocker_ids))
+        if self.deadline is not None:
+            object.__setattr__(self, "deadline", _ensure_utc(self.deadline))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "goal_id": self.goal_id,
+            "summary": _sanitize_text(self.summary),
+            "status": self.status,
+            "dependencies": list(self.dependencies),
+            "blocker_ids": list(self.blocker_ids),
+            "deadline": self.deadline.isoformat() if self.deadline else None,
+        }
+
+    @classmethod
+    def from_mapping(cls, payload: Mapping[str, Any]) -> "GoalNode":
+        deadline = _parse_datetime(payload.get("deadline"))
+        return cls(
+            goal_id=str(payload.get("goal_id") or ""),
+            summary=str(payload.get("summary") or ""),
+            status=str(payload.get("status") or ""),
+            dependencies=tuple(payload.get("dependencies") or ()),
+            blocker_ids=tuple(payload.get("blocker_ids") or ()),
+            deadline=deadline,
+        )
+
+
+@dataclass(frozen=True)
+class OpportunityPolicy:
+    mode: str = "shadow"
+    stale_after_seconds: int = 86400
+    cooldown_seconds: int = 3600
+    expiry_seconds: int = 86400
+
+    def __post_init__(self) -> None:
+        if self.mode not in {"shadow", "active"}:
+            raise ValueError("mode must be shadow or active")
+        for name in ("stale_after_seconds", "cooldown_seconds", "expiry_seconds"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+
+
+@dataclass(frozen=True)
+class Opportunity:
+    opportunity_id: str
+    dedupe_key: str
+    kind: str
+    summary: str
+    recommended_action: str
+    expected_user_value: float
+    confidence: float
+    urgency: str
+    interruption_cost: str
+    risk: str
+    estimated_cost: str
+    observed_at: datetime
+    expires_at: datetime
+    shadow_only: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": "raphael.opportunity.v1",
+            "opportunity_id": self.opportunity_id,
+            "dedupe_key": self.dedupe_key,
+            "kind": self.kind,
+            "summary": _sanitize_text(self.summary),
+            "recommended_action": self.recommended_action,
+            "expected_user_value": self.expected_user_value,
+            "confidence": self.confidence,
+            "urgency": self.urgency,
+            "interruption_cost": self.interruption_cost,
+            "risk": self.risk,
+            "estimated_cost": self.estimated_cost,
+            "observed_at": self.observed_at.isoformat(),
+            "expires_at": self.expires_at.isoformat(),
+            "shadow_only": self.shadow_only,
+            "executed": False,
+            "notified": False,
+        }
+
+
+def detect_opportunities(
+    *,
+    active_mission: Mapping[str, Any] | None,
+    resolved_blockers: Sequence[str],
+    recurring_failures: Mapping[str, int],
+    runtime_anomalies: Sequence[str],
+    prior_records: Sequence[Mapping[str, Any]],
+    policy: OpportunityPolicy,
+    now: datetime | None = None,
+) -> tuple[Opportunity, ...]:
+    observed_at = _ensure_utc(now or datetime.now(timezone.utc))
+    specs: list[tuple[str, str, str, str, float, float]] = []
+    if isinstance(active_mission, Mapping) and active_mission.get("proof_status") != "complete":
+        updated_at = _parse_datetime(active_mission.get("updated_at"))
+        if updated_at and (observed_at - updated_at).total_seconds() >= policy.stale_after_seconds:
+            mission_id = _safe_key(active_mission.get("mission_id") or "active")
+            specs.append(("stale_mission", mission_id, "Active mission is stale", "check_mission_status", 0.72, 0.82))
+    for blocker in resolved_blockers:
+        key = _safe_key(blocker)
+        specs.append(("resolved_blocker", key, f"Resolved blocker: {blocker}", "prepare_mission_resume", 0.8, 0.74))
+    for failure_class, count in recurring_failures.items():
+        if isinstance(count, bool) or not isinstance(count, int) or count < 2:
+            continue
+        key = _safe_key(failure_class)
+        specs.append(("recurring_failure", key, f"Recurring failure: {failure_class} ({count})", "prepare_failure_replay", 0.76, 0.8))
+    for anomaly in runtime_anomalies:
+        key = _safe_key(anomaly)
+        specs.append(("runtime_anomaly", key, f"Runtime anomaly: {anomaly}", "check_runtime_status", 0.68, 0.86))
+
+    recent = _recent_dedupe_keys(prior_records, observed_at, policy.cooldown_seconds)
+    opportunities = []
+    for kind, key, summary, action, value, confidence in specs:
+        dedupe_key = f"{kind}:{key}"
+        if dedupe_key in recent:
+            continue
+        digest = hashlib.sha256(f"{dedupe_key}|{observed_at.isoformat()}".encode()).hexdigest()[:16]
+        risk = "R2" if kind == "recurring_failure" else "R1"
+        opportunities.append(
+            Opportunity(
+                opportunity_id=f"opportunity-{digest}",
+                dedupe_key=dedupe_key,
+                kind=kind,
+                summary=summary,
+                recommended_action=action,
+                expected_user_value=value,
+                confidence=confidence,
+                urgency="medium",
+                interruption_cost="low",
+                risk=risk,
+                estimated_cost="low",
+                observed_at=observed_at,
+                expires_at=observed_at + timedelta(seconds=policy.expiry_seconds),
+                shadow_only=True,
+            )
+        )
+    return tuple(opportunities)
+
+
+def record_shadow_opportunities(
+    opportunities: Sequence[Opportunity], *, policy: OpportunityPolicy
+) -> None:
+    if policy.mode != "shadow":
+        raise ValueError("opportunity recorder is shadow-only")
+    if not opportunities:
+        return
+    with raphael_state_lock():
+        path = get_opportunities_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            for opportunity in opportunities:
+                if not opportunity.shadow_only:
+                    raise ValueError("opportunity must be shadow-only")
+                stream.write(json.dumps(opportunity.to_dict(), sort_keys=True) + "\n")
+
+
+def get_opportunities_path():
+    return get_raphael_state_dir() / "opportunities.jsonl"
+
+
+def get_goal_graph_path():
+    return get_raphael_state_dir() / "goal_graph.json"
+
+
+def write_goal_graph(nodes: Sequence[GoalNode]) -> None:
+    payload = {
+        "schema_version": "raphael.goal_graph.v1",
+        "nodes": [node.to_dict() for node in nodes],
+    }
+    with raphael_state_lock():
+        atomic_json_write(get_goal_graph_path(), payload, sort_keys=True)
+
+
+def read_goal_graph() -> tuple[GoalNode, ...]:
+    path = get_goal_graph_path()
+    if not path.is_file():
+        return ()
+    with raphael_state_lock():
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != "raphael.goal_graph.v1":
+        raise ValueError("unsupported Raphael goal graph schema")
+    raw_nodes = payload.get("nodes")
+    if not isinstance(raw_nodes, list):
+        raise ValueError("goal graph nodes must be a list")
+    return tuple(GoalNode.from_mapping(item) for item in raw_nodes if isinstance(item, Mapping))
+
+
+def read_opportunity_records(*, limit: int = 500) -> list[dict[str, Any]]:
+    path = get_opportunities_path()
+    if not path.is_file() or limit <= 0:
+        return []
+    records = []
+    with raphael_state_lock():
+        for line in path.read_text(encoding="utf-8").splitlines()[-limit:]:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                records.append(item)
+    return records
+
+
+def opportunity_health(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    return {
+        "mode": "shadow",
+        "recorded": len(records),
+        "executed": sum(item.get("executed") is True for item in records),
+        "notified": sum(item.get("notified") is True for item in records),
+    }
+
+
+def _recent_dedupe_keys(records, now: datetime, cooldown_seconds: int) -> set[str]:
+    keys = set()
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        observed = _parse_datetime(record.get("observed_at"))
+        if observed and 0 <= (now - observed).total_seconds() < cooldown_seconds:
+            keys.add(str(record.get("dedupe_key") or ""))
+    return keys
+
+
+def _parse_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return _ensure_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _safe_key(value: Any) -> str:
+    text = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(value or "").strip()).strip("_")
+    return text[:96] or "unknown"
+
+
+def _sanitize_text(value: str) -> str:
+    return _PRIVATE_PATH_RE.sub("[private-path]", str(value))[:240]
+
+
+__all__ = [
+    "GoalNode", "Opportunity", "OpportunityPolicy", "detect_opportunities",
+    "get_goal_graph_path", "get_opportunities_path", "opportunity_health",
+    "read_goal_graph", "read_opportunity_records", "record_shadow_opportunities",
+    "write_goal_graph",
+]

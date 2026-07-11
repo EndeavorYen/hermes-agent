@@ -55,6 +55,7 @@ def render_status(
     mission_state: Mapping[str, Any] | None = None,
     curator_health: Mapping[str, Any] | None = None,
     gateway_truth: Mapping[str, Any] | None = None,
+    opportunity_health: Mapping[str, Any] | None = None,
 ) -> str:
     cards = active_cards(state, now=now)
     card_groups = _collapse_status_cards(cards)[: max(0, max_cards)]
@@ -202,6 +203,19 @@ def render_status(
 
     lines.extend(["", "Skill Library Health:"])
     lines.extend(_format_curator_health_lines(curator_health))
+
+    lines.extend(["", "Opportunity Engine:"])
+    if isinstance(opportunity_health, Mapping):
+        lines.extend(
+            [
+                f"- Mode: {_redacted_status_text(opportunity_health.get('mode')) or 'shadow'}",
+                f"- Recorded: {max(0, int(opportunity_health.get('recorded') or 0))}",
+                f"- Executed: {max(0, int(opportunity_health.get('executed') or 0))}",
+                f"- Notified: {max(0, int(opportunity_health.get('notified') or 0))}",
+            ]
+        )
+    else:
+        lines.append("- Mode: shadow (no records yet)")
 
     lines.extend(["", "Skill Evolution:"])
     lines.append(

@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import inspect
+
+import pytest
+
+
+NOW = datetime(2026, 7, 12, 1, 0, tzinfo=timezone.utc)
+
+
+def test_detects_stale_mission_as_shadow_r1_status_check():
+    from agent.raphael.opportunity import OpportunityPolicy, detect_opportunities
+
+    opportunities = detect_opportunities(
+        active_mission={
+            "mission_id": "mission-1",
+            "goal": "ship Raphael",
+            "proof_status": "pending",
+            "updated_at": (NOW - timedelta(hours=25)).isoformat(),
+        },
+        resolved_blockers=(), recurring_failures={}, runtime_anomalies=(),
+        prior_records=(), policy=OpportunityPolicy(mode="shadow"), now=NOW,
+    )
+    assert len(opportunities) == 1
+    item = opportunities[0]
+    assert item.kind == "stale_mission"
+    assert item.risk == "R1"
+    assert item.recommended_action == "check_mission_status"
+    assert item.shadow_only is True
+    assert item.expires_at > NOW
+
+
+def test_detects_resolved_blocker_and_recurring_failure_with_bounded_risk():
+    from agent.raphael.opportunity import OpportunityPolicy, detect_opportunities
+
+    opportunities = detect_opportunities(
+        active_mission=None,
+        resolved_blockers=("provider credential restored",),
+        recurring_failures={"proof_gate": 3},
+        runtime_anomalies=("gateway_health_unknown",),
+        prior_records=(), policy=OpportunityPolicy(mode="shadow"), now=NOW,
+    )
+    assert {item.kind for item in opportunities} == {
+        "resolved_blocker", "recurring_failure", "runtime_anomaly"
+    }
+    assert {item.risk for item in opportunities} <= {"R0", "R1", "R2"}
+    assert all(item.shadow_only for item in opportunities)
+
+
+def test_cooldown_deduplicates_recent_opportunity():
+    from agent.raphael.opportunity import OpportunityPolicy, detect_opportunities
+
+    prior = ({"dedupe_key": "runtime_anomaly:gateway_health_unknown", "observed_at": NOW.isoformat()},)
+    opportunities = detect_opportunities(
+        active_mission=None, resolved_blockers=(), recurring_failures={},
+        runtime_anomalies=("gateway_health_unknown",), prior_records=prior,
+        policy=OpportunityPolicy(mode="shadow", cooldown_seconds=3600),
+        now=NOW + timedelta(minutes=10),
+    )
+    assert opportunities == ()
+
+
+def test_shadow_recorder_has_no_executor_or_notifier_and_rejects_active_mode(monkeypatch, tmp_path):
+    from agent.raphael.opportunity import OpportunityPolicy, detect_opportunities, record_shadow_opportunities
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    params = inspect.signature(record_shadow_opportunities).parameters
+    assert "executor" not in params
+    assert "notifier" not in params
+    opportunities = detect_opportunities(
+        active_mission=None, resolved_blockers=("/private/tmp/secret restored",),
+        recurring_failures={}, runtime_anomalies=(), prior_records=(),
+        policy=OpportunityPolicy(mode="shadow"), now=NOW,
+    )
+    with pytest.raises(ValueError, match="shadow"):
+        record_shadow_opportunities(opportunities, policy=OpportunityPolicy(mode="active"))
+    record_shadow_opportunities(opportunities, policy=OpportunityPolicy(mode="shadow"))
+    text = (tmp_path / "hermes" / "raphael" / "opportunities.jsonl").read_text()
+    assert "/private/tmp" not in text
+
+
+def test_goal_node_rejects_invalid_status():
+    from agent.raphael.opportunity import GoalNode
+
+    with pytest.raises(ValueError, match="status"):
+        GoalNode(goal_id="goal-1", summary="ship", status="maybe", dependencies=(), blocker_ids=(), deadline=None)
+
+
+def test_goal_graph_round_trips_paused_dependencies(monkeypatch, tmp_path):
+    from agent.raphael.opportunity import GoalNode, read_goal_graph, write_goal_graph
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    deadline = NOW + timedelta(days=1)
+    write_goal_graph(
+        (
+            GoalNode(
+                goal_id="goal-parent",
+                summary="ship Raphael",
+                status="active",
+                dependencies=("goal-child",),
+                blocker_ids=(),
+                deadline=deadline,
+            ),
+            GoalNode(
+                goal_id="goal-child",
+                summary="review /private/tmp/secret.patch",
+                status="paused",
+                dependencies=(),
+                blocker_ids=("approval",),
+                deadline=None,
+            ),
+        )
+    )
+
+    graph = read_goal_graph()
+
+    assert [node.goal_id for node in graph] == ["goal-parent", "goal-child"]
+    assert graph[0].dependencies == ("goal-child",)
+    assert graph[1].status == "paused"
+    assert "/private/tmp" not in graph[1].summary

@@ -7,9 +7,11 @@ from agent.raphael.runtime_api import (
     disable_raphael_mode,
     enable_raphael_mode,
     load_config,
+    opportunity_health,
     raphael_effective_enabled,
     raphael_setup_doctor,
     read_evolution_records,
+    read_opportunity_records,
     read_raw_config,
     read_state,
     render_skill_summary,
@@ -98,6 +100,7 @@ def handle_status(raw_args: str) -> str:
         evolution_records=read_evolution_records(limit=5),
         mission_state=mission.to_dict() if mission is not None else None,
         curator_health=collect_curator_health(),
+        opportunity_health=opportunity_health(read_opportunity_records()),
     )
 
 

@@ -8,6 +8,7 @@ import re
 from agent.raphael.config import raphael_effective_enabled
 from agent.raphael.evolution import read_evolution_records
 from agent.raphael.observer import build_raphael_observation_context
+from agent.raphael.opportunity import opportunity_health, read_opportunity_records
 from agent.raphael.skill_trace import render_skill_summary, summarize_skill_usage
 from agent.raphael.state import read_state
 from agent.raphael.status import collect_curator_health, render_status
@@ -86,9 +87,11 @@ __all__ = [
     "disable_raphael_mode",
     "enable_raphael_mode",
     "load_config",
+    "opportunity_health",
     "raphael_effective_enabled",
     "raphael_setup_doctor",
     "read_evolution_records",
+    "read_opportunity_records",
     "read_raw_config",
     "read_state",
     "render_skill_summary",

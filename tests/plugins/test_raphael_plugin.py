@@ -523,3 +523,47 @@ def test_skill_trace_limits_invalid_values_fall_back_and_minimum_is_zero(
     )
     assert plugin._max_skill_summary_rows() == 0
     assert plugin._max_trace_events() == 0
+
+
+def test_plugin_status_reports_recorded_shadow_opportunities(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+
+    from agent.raphael.opportunity import (
+        OpportunityPolicy,
+        detect_opportunities,
+        record_shadow_opportunities,
+    )
+
+    hermes_home = tmp_path / "hermes_home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _write_config(
+        hermes_home,
+        {
+            "plugins": {"enabled": ["raphael"]},
+            "raphael": {
+                "enabled": True,
+                "mode": "sage_king",
+                "default_conversation_mode_enabled": True,
+            },
+        },
+    )
+    policy = OpportunityPolicy(mode="shadow")
+    record_shadow_opportunities(
+        detect_opportunities(
+            active_mission=None,
+            resolved_blockers=("provider restored",),
+            recurring_failures={},
+            runtime_anomalies=(),
+            prior_records=(),
+            policy=policy,
+            now=datetime(2026, 7, 12, tzinfo=timezone.utc),
+        ),
+        policy=policy,
+    )
+    plugin = _load_plugin_init()
+
+    output = plugin.handle_status("")
+
+    assert "Opportunity Engine:" in output
+    assert "Recorded: 1" in output
+    assert "Executed: 0" in output
