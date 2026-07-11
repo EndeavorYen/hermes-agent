@@ -224,3 +224,20 @@ def test_production_replay_continues_mission_without_writing_runtime_state(tmp_p
     assert decision.mode == "tool_task"
     assert decision.required_proofs == ("focused_tests",)
     assert state.last_decision is None
+
+
+def test_replay_decision_labels_heuristic_strategy_confidence():
+    runtime_contract = resolve_raphael_runtime_contract(_enabled_config())
+
+    decision = replay_raphael_turn(
+        turn_id="turn-strategy",
+        runtime_contract=runtime_contract,
+        user_message="請修改設定並驗證",
+    )
+    payload = decision.to_dict()
+
+    assert payload["confidence_source"] == "heuristic"
+    assert payload["selection_reason"] == "deterministic_control_route"
+    assert payload["candidates"][0]["strategy"] == decision.mode
+    assert payload["candidates"][0]["confidence"] == decision.confidence
+    assert payload["candidates"][0]["confidence_source"] == "heuristic"

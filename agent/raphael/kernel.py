@@ -20,6 +20,7 @@ from agent.raphael.runtime_contract import (
 )
 from agent.raphael.mission import create_mission
 from agent.raphael.models import MissionArtifact, RaphaelMission
+from agent.raphael.outcomes import StrategyCandidate
 from agent.raphael.state import (
     read_active_mission,
     record_turn_decision,
@@ -42,6 +43,9 @@ class RaphaelTurnDecision:
     confidence: float
     completion_policy: str
     runtime_contract: RaphaelRuntimeContract
+    candidates: tuple[StrategyCandidate, ...] = ()
+    selection_reason: str = "deterministic_control_route"
+    confidence_source: str = "heuristic"
 
     @property
     def target_artifact(self) -> str:
@@ -64,6 +68,9 @@ class RaphaelTurnDecision:
             "reference_resolution": self.reference_resolution,
             "clarification_question": self.clarification_question,
             "confidence": self.confidence,
+            "confidence_source": self.confidence_source,
+            "candidates": [candidate.to_dict() for candidate in self.candidates],
+            "selection_reason": self.selection_reason,
             "completion_policy": self.completion_policy,
             "runtime_contract": self.runtime_contract.to_dict(),
         }
@@ -156,6 +163,15 @@ def _build_raphael_turn_decision(
         visual_plan=visual_plan,
     )
     route = _route_with_runtime_contract(control.route, runtime_contract)
+    candidate = StrategyCandidate(
+        strategy=control.mode,
+        expected_value=control.confidence,
+        confidence=control.confidence,
+        confidence_source="heuristic",
+        cost="medium" if control.mode in {"tool_task", "learn_skill"} else "low",
+        risk="R1" if control.mode in {"tool_task", "learn_skill"} else "R0",
+        reversible=True,
+    )
     return RaphaelTurnDecision(
         turn_id=turn_id,
         origin=origin,
@@ -170,6 +186,7 @@ def _build_raphael_turn_decision(
         confidence=control.confidence,
         completion_policy=_completion_policy(control.mode),
         runtime_contract=runtime_contract,
+        candidates=(candidate,),
     )
 
 
