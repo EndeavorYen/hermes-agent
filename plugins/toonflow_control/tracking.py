@@ -15,9 +15,6 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _TERMINAL_TRACKING_STATES = frozenset(
     {"delivered", "failed", "cancelled"}
 )
-_DELIVERY_RESERVATION_TTL_SECONDS = 300.0
-
-
 class TrackingState(StrEnum):
     ACCEPTED = "accepted"
     RUNNING = "running"
@@ -249,13 +246,7 @@ class RunTrackerStore:
                 ):
                     self._connection.execute("ROLLBACK")
                     return False
-                reservation_is_live = (
-                    current.delivery_state is DeliveryState.IN_PROGRESS
-                    and current.delivery_reserved_at is not None
-                    and timestamp - current.delivery_reserved_at
-                    < _DELIVERY_RESERVATION_TTL_SECONDS
-                )
-                if reservation_is_live:
+                if current.delivery_state is DeliveryState.IN_PROGRESS:
                     self._connection.execute("ROLLBACK")
                     return False
                 self._connection.execute(

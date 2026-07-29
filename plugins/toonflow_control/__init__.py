@@ -12,6 +12,15 @@ from typing import Any
 
 from . import schemas, tools
 from .client import ToonflowControlClient
+from .gateway_delivery import GatewayDeliveryRegistry
+from .monitor import ToonflowRunMonitor
+from .tracking import RunTrackerStore, TrackingRecord
+
+_DELIVERY_REGISTRY = GatewayDeliveryRegistry()
+_TRACKER_STORE: RunTrackerStore | None = None
+_RUN_MONITOR: ToonflowRunMonitor | None = None
+_RUNTIME_LOCK = threading.Lock()
+_MONITORED_GATEWAYS: set[int] = set()
 
 _TOOL_DEFINITIONS = (
     (
@@ -99,8 +108,11 @@ def _serialized(
     handler: Callable[..., dict[str, Any]],
 ) -> Callable[..., str]:
     def wrapped(args: dict[str, Any], **kwargs: Any) -> str:
+        result = handler(args, **kwargs)
+        if handler is tools.toonflow_run:
+            _enroll_successful_run(result, kwargs)
         return json.dumps(
-            handler(args, **kwargs),
+            result,
             ensure_ascii=False,
         )
 
@@ -203,6 +215,10 @@ def _claim_explicit_toonflow_turn(
     if not _explicit_toonflow_request(user_message):
         return None
 
+    _DELIVERY_REGISTRY.bind_session(
+        user_message=user_message,
+        session_id=session_id,
+    )
     configured, setup_message = check_toonflow_configured()
     if configured:
         context = (
@@ -238,6 +254,130 @@ def _claim_explicit_toonflow_turn(
             },
         },
     }
+
+
+def _capture_toonflow_gateway_origin(
+    *,
+    event: Any = None,
+    gateway: Any = None,
+    **_: Any,
+) -> None:
+    if (
+        event is None
+        or gateway is None
+    ):
+        return None
+    if not check_toonflow_configured()[0]:
+        return None
+    authorizer = getattr(gateway, "_is_user_authorized", None)
+    if not callable(authorizer):
+        return None
+    try:
+        if not authorizer(getattr(event, "source", None)):
+            return None
+    except Exception:
+        return None
+    if _DELIVERY_REGISTRY.register_gateway(event, gateway) is None:
+        return None
+    _ensure_gateway_monitor(gateway)
+    if _explicit_toonflow_request(getattr(event, "text", "")):
+        _DELIVERY_REGISTRY.capture(event, gateway)
+    return None
+
+
+def _runtime_components() -> tuple[RunTrackerStore, ToonflowRunMonitor]:
+    global _TRACKER_STORE, _RUN_MONITOR
+    with _RUNTIME_LOCK:
+        if _TRACKER_STORE is None:
+            from hermes_constants import get_hermes_home
+
+            _TRACKER_STORE = RunTrackerStore(
+                get_hermes_home()
+                / "runtime"
+                / "toonflow-control"
+                / "tracking.sqlite3"
+            )
+        if _RUN_MONITOR is None:
+            _RUN_MONITOR = ToonflowRunMonitor(
+                _TRACKER_STORE,
+                ToonflowControlClient(),
+                _DELIVERY_REGISTRY,
+            )
+        return _TRACKER_STORE, _RUN_MONITOR
+
+
+def _ensure_gateway_monitor(gateway: Any) -> None:
+    gateway_key = id(gateway)
+    with _RUNTIME_LOCK:
+        if gateway_key in _MONITORED_GATEWAYS:
+            return
+        spawner = getattr(gateway, "_spawn_supervised", None)
+        if not callable(spawner):
+            return
+        _MONITORED_GATEWAYS.add(gateway_key)
+    try:
+        _store, monitor = _runtime_components()
+        spawner(
+            lambda: monitor.run(),
+            "toonflow-run-monitor",
+            restart=True,
+        )
+    except Exception:
+        with _RUNTIME_LOCK:
+            _MONITORED_GATEWAYS.discard(gateway_key)
+        raise
+
+
+def _enroll_successful_run(
+    result: dict[str, Any],
+    kwargs: dict[str, Any],
+) -> None:
+    if result.get("success") is not True:
+        return
+    run = result.get("toonflow")
+    session_id = str(kwargs.get("session_id") or "").strip()
+    origin = _DELIVERY_REGISTRY.origin_for(session_id)
+    if not isinstance(run, dict) or origin is None:
+        result["tracking"] = {
+            "mode": "unavailable",
+            "message": (
+                "The ToonFlow run was accepted without a gateway delivery "
+                "origin; poll toonflow_run_status manually."
+            ),
+        }
+        return
+    try:
+        run_id = str(run["run_id"])
+        project_id = int(run["project_id"])
+        store, _monitor = _runtime_components()
+        record = store.enroll(
+            TrackingRecord.new(
+                run_id=run_id,
+                project_id=project_id,
+                session_id=session_id,
+                platform=origin.platform,
+                chat_id=origin.chat_id,
+                thread_id=origin.thread_id,
+            )
+        )
+        result["tracking"] = {
+            "mode": "durable",
+            "state": record.state.value,
+            "run_id": record.run_id,
+            "project_id": record.project_id,
+            "message": (
+                "Tracking continues independently after this conversation "
+                "turn ends."
+            ),
+        }
+    except (KeyError, TypeError, ValueError, OSError):
+        result["tracking"] = {
+            "mode": "unavailable",
+            "message": (
+                "The ToonFlow run was accepted, but durable tracking could "
+                "not be enrolled; poll toonflow_run_status manually."
+            ),
+        }
 
 
 def _enforce_toonflow_turn_ownership(
@@ -282,3 +422,7 @@ def register(ctx: Any) -> None:
         )
     ctx.register_hook("pre_llm_call", _claim_explicit_toonflow_turn)
     ctx.register_hook("pre_tool_call", _enforce_toonflow_turn_ownership)
+    ctx.register_hook(
+        "pre_gateway_dispatch",
+        _capture_toonflow_gateway_origin,
+    )

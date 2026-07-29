@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -10,6 +11,8 @@ import yaml
 
 import plugins.toonflow_control as plugin
 from hermes_cli.plugins import PluginManager
+from plugins.toonflow_control.gateway_delivery import GatewayDeliveryRegistry
+from plugins.toonflow_control.tracking import RunTrackerStore
 
 
 @dataclass
@@ -41,6 +44,44 @@ class RecordingPluginContext:
         self.hooks[name] = callback
 
 
+class RecordingGateway:
+    def __init__(self, *, authorized: bool = True) -> None:
+        self.authorized = authorized
+        self.adapter = object()
+        self.supervised: list[tuple[Any, str, bool]] = []
+
+    def _is_user_authorized(self, _source: Any) -> bool:
+        return self.authorized
+
+    def _adapter_for_source(self, _source: Any) -> Any:
+        return self.adapter
+
+    def _spawn_supervised(
+        self,
+        factory: Any,
+        name: str,
+        *,
+        restart: bool,
+    ) -> None:
+        self.supervised.append((factory, name, restart))
+
+
+class IdleMonitor:
+    async def run(self) -> None:
+        return None
+
+
+def toonflow_event(prompt: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        text=prompt,
+        source=SimpleNamespace(
+            platform=SimpleNamespace(value="slack"),
+            chat_id="C123",
+            thread_id="1712345.0001",
+        ),
+    )
+
+
 def test_register_exposes_only_control_tools():
     ctx = RecordingPluginContext()
     plugin.register(ctx)
@@ -54,6 +95,169 @@ def test_register_exposes_only_control_tools():
     ]
     assert {item.toolset for item in ctx.tools} == {"toonflow"}
     assert all(item.check_fn() in {True, False} for item in ctx.tools)
+
+
+def test_gateway_tracking_enrolls_authorized_toonflow_run(
+    tmp_path,
+    monkeypatch,
+):
+    prompt = "請用 ToonFlow 製作一支 30 秒短片"
+    store = RunTrackerStore(tmp_path / "tracking.sqlite3")
+    monitor = IdleMonitor()
+    registry = GatewayDeliveryRegistry()
+    monkeypatch.setattr(plugin, "_TRACKER_STORE", store)
+    monkeypatch.setattr(plugin, "_RUN_MONITOR", monitor)
+    monkeypatch.setattr(plugin, "_DELIVERY_REGISTRY", registry)
+    monkeypatch.setattr(plugin, "_MONITORED_GATEWAYS", set())
+    monkeypatch.setenv("TOONFLOW_CONTROL_TOKEN", "fixture")
+    monkeypatch.setenv("TOONFLOW_CONTROL_URL", "http://127.0.0.1:10588")
+    ctx = RecordingPluginContext()
+    plugin.register(ctx)
+    gateway = RecordingGateway()
+
+    ctx.hooks["pre_gateway_dispatch"](
+        event=toonflow_event(prompt),
+        gateway=gateway,
+    )
+    ctx.hooks["pre_llm_call"](
+        user_message=prompt,
+        session_id="session-1",
+        turn_id="turn-1",
+    )
+
+    class Client:
+        def capabilities(self):
+            return {
+                "contract_version": "1.0",
+                "operations": ["produce_story_film"],
+                "route_profiles": ["video.subscription.grok"],
+            }
+
+        def create_run(self, _payload):
+            return {
+                "contract_version": "1.0",
+                "run_id": "run-1",
+                "project_id": 7,
+                "operation": "produce_story_film",
+                "route_profile": "video.subscription.grok",
+                "state": "accepted",
+            }
+
+    run_tool = next(item for item in ctx.tools if item.name == "toonflow_run")
+    result = json.loads(
+        run_tool.handler(
+            {
+                "project_id": 7,
+                "operation": "produce_story_film",
+                "route_profile": "video.subscription.grok",
+            },
+            client=Client(),
+            session_id="session-1",
+        )
+    )
+
+    assert result["tracking"]["mode"] == "durable"
+    assert result["tracking"]["state"] == "accepted"
+    tracked = store.get("run-1")
+    assert tracked is not None
+    assert (tracked.platform, tracked.chat_id, tracked.thread_id) == (
+        "slack",
+        "C123",
+        "1712345.0001",
+    )
+    assert [(name, restart) for _, name, restart in gateway.supervised] == [
+        ("toonflow-run-monitor", True)
+    ]
+
+
+def test_gateway_tracking_ignores_unauthorized_origin(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        plugin,
+        "_TRACKER_STORE",
+        RunTrackerStore(tmp_path / "tracking.sqlite3"),
+    )
+    monkeypatch.setattr(plugin, "_RUN_MONITOR", IdleMonitor())
+    monkeypatch.setattr(
+        plugin,
+        "_DELIVERY_REGISTRY",
+        GatewayDeliveryRegistry(),
+    )
+    monkeypatch.setattr(plugin, "_MONITORED_GATEWAYS", set())
+    monkeypatch.setenv("TOONFLOW_CONTROL_TOKEN", "fixture")
+    gateway = RecordingGateway(authorized=False)
+    ctx = RecordingPluginContext()
+    plugin.register(ctx)
+
+    ctx.hooks["pre_gateway_dispatch"](
+        event=toonflow_event("請用 ToonFlow 製作短片"),
+        gateway=gateway,
+    )
+
+    assert gateway.supervised == []
+
+
+def test_gateway_tracking_does_not_start_when_control_is_unconfigured(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        plugin,
+        "_TRACKER_STORE",
+        RunTrackerStore(tmp_path / "tracking.sqlite3"),
+    )
+    monkeypatch.setattr(plugin, "_RUN_MONITOR", IdleMonitor())
+    monkeypatch.setattr(
+        plugin,
+        "_DELIVERY_REGISTRY",
+        GatewayDeliveryRegistry(),
+    )
+    monkeypatch.setattr(plugin, "_MONITORED_GATEWAYS", set())
+    monkeypatch.delenv("TOONFLOW_CONTROL_TOKEN", raising=False)
+    monkeypatch.delenv("TOONFLOW_CONTROL_TOKEN_FILE", raising=False)
+    gateway = RecordingGateway()
+    ctx = RecordingPluginContext()
+    plugin.register(ctx)
+
+    ctx.hooks["pre_gateway_dispatch"](
+        event=toonflow_event("請用 ToonFlow 製作短片"),
+        gateway=gateway,
+    )
+
+    assert gateway.supervised == []
+
+
+def test_authorized_gateway_message_starts_recovery_monitor(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        plugin,
+        "_TRACKER_STORE",
+        RunTrackerStore(tmp_path / "tracking.sqlite3"),
+    )
+    monkeypatch.setattr(plugin, "_RUN_MONITOR", IdleMonitor())
+    monkeypatch.setattr(
+        plugin,
+        "_DELIVERY_REGISTRY",
+        GatewayDeliveryRegistry(),
+    )
+    monkeypatch.setattr(plugin, "_MONITORED_GATEWAYS", set())
+    monkeypatch.setenv("TOONFLOW_CONTROL_TOKEN", "fixture")
+    gateway = RecordingGateway()
+    ctx = RecordingPluginContext()
+    plugin.register(ctx)
+
+    ctx.hooks["pre_gateway_dispatch"](
+        event=toonflow_event("一般訊息，不是新的 ToonFlow 請求"),
+        gateway=gateway,
+    )
+
+    assert [(name, restart) for _, name, restart in gateway.supervised] == [
+        ("toonflow-run-monitor", True)
+    ]
 
 
 def test_registered_handlers_serialize_for_hermes_registry(monkeypatch):

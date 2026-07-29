@@ -77,6 +77,7 @@ def test_delivery_reservation_is_idempotent_for_selected_checksum(tmp_path):
 
     assert store.reserve_delivery("run-1", "a" * 64, now=31.0) is True
     assert store.reserve_delivery("run-1", "a" * 64, now=32.0) is False
+    assert store.reserve_delivery("run-1", "a" * 64, now=632.0) is False
 
     delivered = store.confirm_delivery(
         "run-1",

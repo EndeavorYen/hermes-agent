@@ -18,6 +18,7 @@ _RUN_FIELDS = (
     "shot_ids",
     "state",
     "artifacts",
+    "film",
     "failure",
     "created_at",
     "updated_at",
@@ -32,6 +33,15 @@ _ARTIFACT_FIELDS = (
     "state",
 )
 _SELECTION_FIELDS = ("contract_version", "run_id", "artifact_id", "selected")
+_FILM_FIELDS = (
+    "output_path",
+    "sha256",
+    "width",
+    "height",
+    "duration_seconds",
+    "fps",
+    "has_audio",
+)
 
 
 def toonflow_capabilities(
@@ -275,4 +285,7 @@ def _public_run(value: dict[str, Any]) -> dict[str, Any]:
     failure = public.get("failure")
     if isinstance(failure, dict):
         public["failure"] = _public_object(failure, ("code", "message"))
+    film = public.get("film")
+    if isinstance(film, dict):
+        public["film"] = _public_object(film, _FILM_FIELDS)
     return public

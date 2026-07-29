@@ -291,6 +291,41 @@ def test_status_returns_toonflow_run_without_bridge_fields():
     assert "bridge_job_id" not in json.dumps(result)
 
 
+def test_status_exposes_only_selected_film_delivery_fields():
+    client = RecordingClient(
+        run={
+            "run_id": "run-1",
+            "state": "succeeded",
+            "film": {
+                "output_path": "/private/tmp/selected-film.mp4",
+                "sha256": "a" * 64,
+                "width": 1024,
+                "height": 576,
+                "duration_seconds": 30,
+                "fps": 24,
+                "has_audio": True,
+                "provider_transcript": "must-not-escape",
+            },
+        }
+    )
+
+    result = tools.toonflow_run_status(
+        {"run_id": "run-1"},
+        client=client,
+    )
+
+    assert result["toonflow"]["film"] == {
+        "output_path": "/private/tmp/selected-film.mp4",
+        "sha256": "a" * 64,
+        "width": 1024,
+        "height": 576,
+        "duration_seconds": 30,
+        "fps": 24,
+        "has_audio": True,
+    }
+    assert "provider_transcript" not in json.dumps(result)
+
+
 @pytest.mark.parametrize(
     ("handler", "payload", "recording_attr"),
     [
