@@ -52,3 +52,100 @@ def test_smoke_rejects_internal_or_billing_fields():
             {"run_id": "run-1", "billing_credentials": "secret"}
         )
     assert caught.value.failure_class == "boundary_violation"
+
+
+def test_story_delivery_proof_requires_terminal_film_and_tracker_delivery():
+    proof = smoke.build_story_delivery_proof(
+        {
+            "run_id": "run-42",
+            "project_id": 42,
+            "state": "succeeded",
+            "shot_ids": [1, 2, 3, 4, 5],
+            "artifacts": [
+                {
+                    "owner_type": "video",
+                    "owner_id": owner_id,
+                    "artifact_id": f"video-{owner_id}",
+                    "sha256": f"{owner_id % 10}" * 64,
+                }
+                for owner_id in range(10, 20)
+            ],
+            "film": {
+                "output_path": "/private/tmp/selected-film.mp4",
+                "sha256": "f" * 64,
+                "duration_seconds": 30,
+            },
+        },
+        {
+            "run_id": "run-42",
+            "project_id": 42,
+            "delivery_state": "delivered",
+            "delivery_receipt": "receipt-42",
+            "selected_sha256": "f" * 64,
+        },
+    )
+
+    assert proof == {
+        "proof_id": "hermes_supervised",
+        "passed": True,
+        "evidence_class": "live",
+        "billing_class": "not_applicable",
+        "run_id": "run-42",
+        "project_id": 42,
+        "shot_count": 5,
+        "candidate_count": 10,
+        "duration_seconds": 30,
+        "artifact_sha256": "f" * 64,
+        "delivery_state": "delivered",
+        "delivery_receipt": "receipt-42",
+        "toonflow_contract_version": "1.0",
+    }
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda run, tracking: run.update({"shot_ids": [1, 2, 3, 4]}),
+        lambda run, tracking: run["film"].update(
+            {"duration_seconds": 24}
+        ),
+        lambda run, tracking: tracking.update(
+            {"delivery_state": "delivery_pending"}
+        ),
+        lambda run, tracking: tracking.update(
+            {"selected_sha256": "e" * 64}
+        ),
+    ],
+)
+def test_story_delivery_proof_fails_closed_on_incomplete_evidence(
+    mutation,
+):
+    run = {
+        "contract_version": "1.0",
+        "run_id": "run-42",
+        "project_id": 42,
+        "state": "succeeded",
+        "shot_ids": [1, 2, 3, 4, 5],
+        "artifacts": [
+            {"owner_type": "video"}
+            for _ in range(10)
+        ],
+        "film": {
+            "sha256": "f" * 64,
+            "duration_seconds": 30,
+        },
+    }
+    tracking = {
+        "run_id": "run-42",
+        "project_id": 42,
+        "delivery_state": "delivered",
+        "delivery_receipt": "receipt-42",
+        "selected_sha256": "f" * 64,
+    }
+    mutation(run, tracking)
+
+    with pytest.raises(
+        ToonflowControlError,
+        match="complete story-film delivery proof",
+    ):
+        smoke.build_story_delivery_proof(run, tracking)

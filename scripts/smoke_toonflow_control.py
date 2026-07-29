@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -26,6 +27,7 @@ _FORBIDDEN_RESPONSE_KEYS = (
     "billing",
     "credential",
 )
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def assert_public_response(value: object) -> None:
@@ -43,6 +45,100 @@ def assert_public_response(value: object) -> None:
     elif isinstance(value, list):
         for item in value:
             assert_public_response(item)
+
+
+def build_story_delivery_proof(
+    run: dict[str, Any],
+    tracking: Any,
+) -> dict[str, Any]:
+    """Build a fail-closed, privacy-safe live story delivery proof."""
+
+    assert_public_response(run)
+    film = run.get("film")
+    artifacts = run.get("artifacts")
+    shot_ids = run.get("shot_ids")
+    run_id = str(run.get("run_id") or "")
+    project_id = int(run.get("project_id") or 0)
+    delivery_state = str(
+        _tracking_value(tracking, "delivery_state") or ""
+    )
+    delivery_receipt = str(
+        _tracking_value(tracking, "delivery_receipt") or ""
+    )
+    selected_sha256 = str(
+        _tracking_value(tracking, "selected_sha256") or ""
+    )
+    tracking_run_id = str(
+        _tracking_value(tracking, "run_id") or ""
+    )
+    tracking_project_id = int(
+        _tracking_value(tracking, "project_id") or 0
+    )
+    film_sha256 = (
+        str(film.get("sha256") or "")
+        if isinstance(film, dict)
+        else ""
+    )
+    duration_seconds = (
+        float(film.get("duration_seconds") or 0)
+        if isinstance(film, dict)
+        else 0.0
+    )
+    candidate_count = (
+        sum(
+            1
+            for artifact in artifacts
+            if isinstance(artifact, dict)
+            and artifact.get("owner_type") == "video"
+        )
+        if isinstance(artifacts, list)
+        else 0
+    )
+    complete = (
+        run.get("state") == "succeeded"
+        and run_id
+        and project_id > 0
+        and tracking_run_id == run_id
+        and tracking_project_id == project_id
+        and isinstance(shot_ids, list)
+        and len(shot_ids) == 5
+        and candidate_count == 10
+        and _SHA256.fullmatch(film_sha256)
+        and duration_seconds == 30
+        and delivery_state == "delivered"
+        and bool(delivery_receipt)
+        and selected_sha256 == film_sha256
+    )
+    if not complete:
+        raise ToonflowControlError(
+            "Unable to build a complete story-film delivery proof.",
+            failure_class="proof_incomplete",
+        )
+    return {
+        "proof_id": "hermes_supervised",
+        "passed": True,
+        "evidence_class": "live",
+        "billing_class": "not_applicable",
+        "run_id": run_id,
+        "project_id": project_id,
+        "shot_count": len(shot_ids),
+        "candidate_count": candidate_count,
+        "duration_seconds": int(duration_seconds),
+        "artifact_sha256": film_sha256,
+        "delivery_state": delivery_state,
+        "delivery_receipt": delivery_receipt,
+        "toonflow_contract_version": str(
+            run.get("contract_version") or "1.0"
+        ),
+    }
+
+
+def _tracking_value(tracking: Any, field: str) -> Any:
+    if isinstance(tracking, dict):
+        value = tracking.get(field)
+    else:
+        value = getattr(tracking, field, None)
+    return getattr(value, "value", value)
 
 
 def run_smoke(
