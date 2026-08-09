@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts.hermes_upgrade_inventory import (
     ManifestRow,
     InventoryRow,
@@ -14,7 +16,7 @@ from scripts.hermes_upgrade_inventory import (
 )
 
 
-def _repo_with_evidence(tmp_path):
+def _repo_with_evidence(tmp_path, *, extra_paths=()):
     repo = tmp_path / "repo"
     repo.mkdir()
     for command in (
@@ -30,9 +32,9 @@ def _repo_with_evidence(tmp_path):
         "tests/target_test.py",
         "runtime/wiring.py",
         "tests/pristine_test.py",
-    ):
+    ) + tuple(extra_paths):
         path = repo / relative_path
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("# evidence\n")
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
     subprocess.run(
@@ -48,6 +50,151 @@ def _repo_with_evidence(tmp_path):
         text=True,
     ).stdout.strip()
     return repo, sha
+
+
+def _upstream_equivalent_row(retained_paths):
+    return ManifestRow(
+        contract_id="equivalent",
+        classification="upstream-equivalent",
+        callers=["HEAD:agent/source.py->HEAD:agent/target.py"],
+        retained_paths=retained_paths,
+        tests=["tests/target_test.py"],
+        runtime_evidence="runtime/wiring.py",
+        privacy="versionable",
+        exit_condition="upstream owns the behavior",
+        upstream_code_paths=["HEAD:agent/target.py"],
+        upstream_docs_paths=["HEAD:docs/target.md"],
+        upstream_tests=["HEAD:tests/target_test.py"],
+        runtime_wiring_paths=["HEAD:runtime/wiring.py"],
+    )
+
+
+def test_upstream_equivalent_allows_private_like_paths_tracked_at_target(tmp_path):
+    repo, sha = _repo_with_evidence(
+        tmp_path,
+        extra_paths=(".env.example", "infographic/source/infographic.png"),
+    )
+
+    assert validate_row(
+        _upstream_equivalent_row([".env.example", "infographic/source/infographic.png"]),
+        repo_root=repo,
+        repo=repo,
+        target_sha=sha,
+    ).errors == []
+
+
+def test_upstream_equivalent_rejects_private_like_path_not_tracked_at_target(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path)
+    untracked_media = repo / "infographic" / "untracked.png"
+    untracked_media.parent.mkdir()
+    untracked_media.write_text("not in target\n")
+
+    assert validate_row(
+        _upstream_equivalent_row(["infographic/untracked.png"]),
+        repo_root=repo,
+        repo=repo,
+        target_sha=sha,
+    ).errors == [
+        "equivalent: upstream-equivalent private retained path is not tracked at target 'infographic/untracked.png'"
+    ]
+
+
+def test_discard_claims_private_like_paths_without_retaining_them(tmp_path):
+    for relative_path in (
+        ".env",
+        ".env.example",
+        ".envrc",
+        "state.db",
+        "cache/run.json",
+        "infographic/source/infographic.png",
+    ):
+        path = tmp_path / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("local-only\n")
+
+    assert validate_row(
+        ManifestRow(
+            contract_id="discarded-local-artifacts",
+            classification="discard",
+            callers=[],
+            retained_paths=[
+                ".env",
+                ".env.example",
+                ".envrc",
+                "state.db",
+                "cache/run.json",
+                "infographic/source/infographic.png",
+            ],
+            tests=[],
+            runtime_evidence="",
+            privacy="local-only",
+            exit_condition="",
+        ),
+        repo_root=tmp_path,
+    ).errors == []
+
+
+@pytest.mark.parametrize("classification", ["port-as-config/plugin/skill", "port-core-required"])
+@pytest.mark.parametrize("private_path", [".env", "state.db", "cache/run.json", "media.png"])
+def test_port_classifications_reject_private_artifacts(classification, private_path, tmp_path):
+    path = tmp_path / private_path
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("private\n")
+    row = ManifestRow(
+        contract_id="port",
+        classification=classification,
+        callers=["caller"],
+        retained_paths=[private_path],
+        tests=["test.py"],
+        runtime_evidence="runtime",
+        privacy="local-only",
+        exit_condition="exit",
+        upstream_equivalent_search="search" if classification == "port-core-required" else "",
+        pristine_failure_test="failure" if classification == "port-core-required" else "",
+    )
+
+    assert f"port: private retained path {private_path!r}" in validate_row(row, repo_root=tmp_path).errors
+
+
+@pytest.mark.parametrize("classification", ["port-as-config/plugin/skill", "port-core-required"])
+@pytest.mark.parametrize("example_path", [".env.example", ".envrc"])
+def test_port_classifications_reject_env_examples(classification, example_path, tmp_path):
+    path = tmp_path / example_path
+    path.write_text("example\n")
+    row = ManifestRow(
+        contract_id="port",
+        classification=classification,
+        callers=["caller"],
+        retained_paths=[example_path],
+        tests=["test.py"],
+        runtime_evidence="runtime",
+        privacy="versionable",
+        exit_condition="exit",
+        upstream_equivalent_search="search" if classification == "port-core-required" else "",
+        pristine_failure_test="failure" if classification == "port-core-required" else "",
+    )
+
+    assert f"port: private retained path {example_path!r}" in validate_row(row, repo_root=tmp_path).errors
+
+
+def test_source_module_named_delivery_ledger_is_not_private(tmp_path):
+    path = tmp_path / "gateway" / "delivery_ledger.py"
+    path.parent.mkdir()
+    path.write_text("# source module\n")
+
+    assert validate_row(
+        ManifestRow(
+            contract_id="delivery-ledger-source",
+            classification="port-as-config/plugin/skill",
+            callers=[],
+            retained_paths=["gateway/delivery_ledger.py"],
+            tests=[],
+            runtime_evidence="",
+            privacy="versionable",
+            exit_condition="",
+        ),
+        repo_root=tmp_path,
+    ).errors == []
 
 
 def test_manifest_rejects_unknown_classification(tmp_path):
@@ -93,7 +240,6 @@ def test_manifest_rejects_duplicate_unknown_and_private_artifacts(tmp_path):
     )
 
     assert validate_manifest(manifest, repo_root=tmp_path).errors == [
-        "media: private retained path 'state.db'",
         "media: duplicate contract_id",
         "media: upstream-equivalent requires callers",
         "media: private retained path 'cache/run.json'",

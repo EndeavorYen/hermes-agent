@@ -172,6 +172,29 @@ def _git_has_path(repo: Path, reference: str) -> bool:
     return completed.returncode == 0
 
 
+def _git_has_blob(repo: Path, reference: str) -> bool:
+    completed = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-t", reference],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return completed.returncode == 0 and completed.stdout.strip() == "blob"
+
+
+def _allows_private_retained_path(
+    row: ManifestRow, path: str, repo: Path | None, target_sha: str | None
+) -> bool:
+    if row.classification == "discard":
+        return True
+    return bool(
+        row.classification == "upstream-equivalent"
+        and repo is not None
+        and target_sha is not None
+        and _git_has_blob(repo, f"{target_sha}:{path}")
+    )
+
+
 def _is_repo_reference(repo: Path, value: str) -> bool:
     ref, separator, path = value.partition(":")
     return bool(separator and ref and path and _git_has_path(repo, f"{ref}:{path}"))
@@ -355,7 +378,13 @@ def validate_row(
     root = repo_root
     for retained_path in row.retained_paths:
         if _private_path(retained_path):
-            errors.append(f"{row.contract_id}: private retained path {retained_path!r}")
+            if not _allows_private_retained_path(row, retained_path, repo, target_sha):
+                if row.classification == "upstream-equivalent" and repo is not None and target_sha is not None:
+                    errors.append(
+                        f"{row.contract_id}: upstream-equivalent private retained path is not tracked at target {retained_path!r}"
+                    )
+                else:
+                    errors.append(f"{row.contract_id}: private retained path {retained_path!r}")
         elif root is not None and not (root / retained_path).is_file():
             errors.append(f"{row.contract_id}: retained path does not exist {retained_path!r}")
     for test_path in row.tests:
