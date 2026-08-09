@@ -416,7 +416,7 @@ def test_core_port_requires_upstream_search_and_pristine_failure_test(tmp_path):
     ]
 
 
-def test_manifest_inventory_allows_unclaimed_paths_but_rejects_duplicate_claims(tmp_path):
+def test_manifest_inventory_allows_unclaimed_paths_and_same_classification_owners(tmp_path):
     for relative_path in ("agent/a.py", "agent/b.py"):
         path = tmp_path / relative_path
         path.parent.mkdir(exist_ok=True)
@@ -445,9 +445,7 @@ def test_manifest_inventory_allows_unclaimed_paths_but_rejects_duplicate_claims(
         "| a | discard | | agent/a.py; agent/b.py | | | versionable | | | | | | | |\n"
         "| b | discard | | agent/b.py | | | versionable | | | | | | | |\n"
     )
-    assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == [
-        "manifest: local inventory path classified more than once 'agent/b.py'"
-    ]
+    assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == []
 
 
 def test_manifest_rejects_remaining_local_delta_catch_all(tmp_path):
@@ -711,12 +709,74 @@ def _write_conflict_inputs(tmp_path, *, inventory_rows, manifest_paths, ledger_r
     ledger.write_text(
         "| path | upstream_base | local_contract | decision | target_path | focused_tests | exit_condition |\n"
         "|---|---|---|---|---|---|---|\n"
-        + "".join(
-            f"| {path} | v2026.8.3 | contract | {decision} | {target} | focused | exit |\n"
-            for path, decision, target in ledger_rows
-        )
+        + "".join(_conflict_ledger_line(row) for row in ledger_rows)
     )
     return inventory, manifest, ledger
+
+
+def _conflict_ledger_line(row):
+    if len(row) == 3:
+        path, decision, target = row
+        local_contract = "contract"
+    else:
+        path, local_contract, decision, target = row
+    return (
+        f"| {path} | v2026.8.3 | {local_contract} | {decision} | {target} | focused | exit |\n"
+    )
+
+
+def _write_owned_conflict_inputs(tmp_path, *, inventory_rows, manifest_rows, ledger_rows):
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(inventory_rows))
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        + "".join(
+            f"| {contract_id} | {classification} | search | {'; '.join(paths)} | | proof | versionable | exit | | | | | | |\n"
+            for contract_id, classification, paths in manifest_rows
+        )
+    )
+    ledger = tmp_path / "ledger.md"
+    ledger.write_text(
+        "| path | upstream_base | local_contract | decision | target_path | focused_tests | exit_condition |\n"
+        "|---|---|---|---|---|---|---|\n"
+        + "".join(_conflict_ledger_line(row) for row in ledger_rows)
+    )
+    return inventory, manifest, ledger
+
+
+def _assert_conflict_api_and_cli(inventory, manifest, ledger, context, expected_errors):
+    assert validate_conflicts(inventory, manifest, ledger, **context).errors == expected_errors
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/hermes_upgrade_inventory.py",
+            "validate-conflicts",
+            "--inventory",
+            str(inventory),
+            "--manifest",
+            str(manifest),
+            "--ledger",
+            str(ledger),
+            "--repo",
+            str(context["repo"]),
+            "--evidence-root",
+            str(context["evidence_root"]),
+            "--base-sha",
+            context["base_sha"],
+            "--target-sha",
+            context["target_sha"],
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == int(bool(expected_errors))
+    assert completed.stdout == "".join(f"{error}\n" for error in expected_errors)
+    assert completed.stderr == ""
 
 
 def _conflict_context(tmp_path, *, extra_paths=()):
@@ -760,7 +820,7 @@ def test_validate_conflicts_ignores_ordinary_overlap_without_a_manifest_contract
             {"path": "agent/b.py", "side": "upstream", "status": "M", "overlap": True},
         ],
         manifest_paths=["agent/kept.py"],
-        ledger_rows=[("agent/kept.py", "port-as-config/plugin/skill", "agent/kept.py")],
+        ledger_rows=[("agent/kept.py", "discard", "agent/kept.py")],
     )
 
     assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == []
@@ -776,12 +836,236 @@ def test_validate_conflicts_requires_each_manifest_referenced_overlap_once(tmp_p
             {"path": "agent/b.py", "side": "upstream", "status": "M", "overlap": True},
         ],
         manifest_paths=["agent/a.py", "agent/b.py"],
-        ledger_rows=[("agent/a.py", "port-as-config/plugin/skill", "agent/a.py")],
+        ledger_rows=[("agent/a.py", "discard", "agent/a.py")],
     )
 
     assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == [
         "conflicts: manifest overlap path missing from ledger 'agent/b.py'"
     ]
+
+
+def test_validate_conflicts_api_and_cli_reject_false_manifest_owner(tmp_path):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/kept.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_rows=[("actual-owner", "discard", ["agent/kept.py"])],
+        ledger_rows=[("agent/kept.py", "false-owner", "discard", "agent/kept.py")],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path),
+        [
+            "conflicts: local_contract mismatch for 'agent/kept.py': expected 'actual-owner', got 'false-owner'"
+        ],
+    )
+
+
+def test_validate_conflicts_api_and_cli_reject_manifest_decision_mismatch(tmp_path):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/kept.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_rows=[("actual-owner", "discard", ["agent/kept.py"])],
+        ledger_rows=[
+            (
+                "agent/kept.py",
+                "actual-owner",
+                "port-as-config/plugin/skill",
+                "agent/kept.py",
+            )
+        ],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path),
+        [
+            "conflicts: decision mismatch for 'agent/kept.py': expected 'discard', got 'port-as-config/plugin/skill'"
+        ],
+    )
+
+
+def test_validate_conflicts_api_and_cli_accept_valid_manifest_owner_and_decision(tmp_path):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/kept.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_rows=[("actual-owner", "discard", ["agent/kept.py"])],
+        ledger_rows=[("agent/kept.py", "actual-owner", "discard", "agent/kept.py")],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path),
+        [],
+    )
+
+
+def test_validate_conflicts_api_and_cli_accept_canonical_same_classification_owner_set(
+    tmp_path,
+):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/kept.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_rows=[
+            ("owner-z", "discard", ["agent/kept.py"]),
+            ("owner-a", "discard", ["agent/kept.py"]),
+        ],
+        ledger_rows=[("agent/kept.py", "owner-a;owner-z", "discard", "agent/kept.py")],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path),
+        [],
+    )
+
+
+def test_validate_conflicts_api_and_cli_reject_noncanonical_owner_order(tmp_path):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/kept.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_rows=[
+            ("owner-z", "discard", ["agent/kept.py"]),
+            ("owner-a", "discard", ["agent/kept.py"]),
+        ],
+        ledger_rows=[("agent/kept.py", "owner-z;owner-a", "discard", "agent/kept.py")],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path),
+        [
+            "conflicts: local_contract mismatch for 'agent/kept.py': expected 'owner-a;owner-z', got 'owner-z;owner-a'"
+        ],
+    )
+
+
+def test_validate_conflicts_api_and_cli_reject_ambiguous_owner_classifications(tmp_path):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/kept.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_rows=[
+            ("discard-owner", "discard", ["agent/kept.py"]),
+            ("port-owner", "port-as-config/plugin/skill", ["agent/kept.py"]),
+        ],
+        ledger_rows=[
+            ("agent/kept.py", "discard-owner;port-owner", "discard", "agent/kept.py")
+        ],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path),
+        [
+            "conflicts: ambiguous manifest classifications for 'agent/kept.py': 'discard', 'port-as-config/plugin/skill'"
+        ],
+    )
+
+
+def test_validate_conflicts_api_and_cli_accept_fixed_unowned_required_audit_marker(tmp_path):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_rows=[("unrelated", "discard", [])],
+        ledger_rows=[
+            (
+                "agent/codex_runtime.py",
+                "required-audit",
+                "upstream-equivalent",
+                "agent/codex_runtime.py",
+            )
+        ],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path, extra_paths=("agent/codex_runtime.py",)),
+        [],
+    )
+
+
+def test_validate_conflicts_api_and_cli_reject_arbitrary_fixed_audit_owner(tmp_path):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_rows=[("unrelated", "discard", [])],
+        ledger_rows=[
+            (
+                "agent/codex_runtime.py",
+                "fabricated-contract",
+                "upstream-equivalent",
+                "agent/codex_runtime.py",
+            )
+        ],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path, extra_paths=("agent/codex_runtime.py",)),
+        [
+            "conflicts: local_contract mismatch for required audit path 'agent/codex_runtime.py': expected 'required-audit', got 'fabricated-contract'"
+        ],
+    )
+
+
+def test_validate_conflicts_api_and_cli_reject_fixed_audit_decision_mismatch(tmp_path):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_rows=[("unrelated", "discard", [])],
+        ledger_rows=[
+            (
+                "agent/codex_runtime.py",
+                "required-audit",
+                "discard",
+                "agent/codex_runtime.py",
+            )
+        ],
+    )
+
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        _conflict_context(tmp_path, extra_paths=("agent/codex_runtime.py",)),
+        [
+            "conflicts: decision mismatch for required audit path 'agent/codex_runtime.py': expected 'upstream-equivalent', got 'discard'"
+        ],
+    )
 
 
 def test_validate_conflicts_requires_target_present_audit_paths_including_target_only(tmp_path):
@@ -808,12 +1092,12 @@ def test_validate_conflicts_requires_target_present_audit_paths_including_target
         capture_output=True,
         text=True,
     ).stdout.strip()
-    inventory, manifest, ledger = _write_conflict_inputs(
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
         tmp_path,
         inventory_rows=[],
-        manifest_paths=[],
+        manifest_rows=[("unrelated", "discard", [])],
         ledger_rows=[
-            (path, "upstream-equivalent", path)
+            (path, "required-audit", "upstream-equivalent", path)
             for path in sorted(base_paths)
         ],
     )
@@ -831,9 +1115,25 @@ def test_validate_conflicts_requires_target_present_audit_paths_including_target
 
     ledger.write_text(
         ledger.read_text()
-        + "| hermes_cli/config_migrations.py | target-only | config-migrations | upstream-equivalent | hermes_cli/config_migrations.py | scripts/run_tests.sh tests/hermes_cli/test_config.py -q | remove after Task 11 copied-home migration proof |\n"
+        + "| hermes_cli/config_migrations.py | target-only | required-audit | upstream-equivalent | hermes_cli/config_migrations.py | scripts/run_tests.sh tests/hermes_cli/test_config.py -q | remove after Task 11 copied-home migration proof |\n"
     )
-    assert validate_conflicts(inventory, manifest, ledger, **context).errors == []
+    _assert_conflict_api_and_cli(
+        inventory,
+        manifest,
+        ledger,
+        context,
+        [
+            "conflicts: local_contract mismatch for required audit path 'hermes_cli/config_migrations.py': expected 'target-provided-required-audit', got 'required-audit'"
+        ],
+    )
+
+    ledger.write_text(
+        ledger.read_text().replace(
+            "| target-only | required-audit | upstream-equivalent |",
+            "| target-only | target-provided-required-audit | upstream-equivalent |",
+        )
+    )
+    _assert_conflict_api_and_cli(inventory, manifest, ledger, context, [])
 
 
 def test_validate_conflicts_requires_complete_manifest_validation_context(tmp_path):
@@ -869,7 +1169,12 @@ def test_validate_conflicts_uses_context_shas_for_required_non_overlap_audit_pat
         inventory_rows=[],
         manifest_paths=[],
         ledger_rows=[
-            ("agent/memory_provider.py", "upstream-equivalent", "agent/memory_provider.py")
+            (
+                "agent/memory_provider.py",
+                "required-audit",
+                "upstream-equivalent",
+                "agent/memory_provider.py",
+            )
         ],
     )
 
@@ -1016,7 +1321,7 @@ def test_validate_conflicts_cli_is_silent_for_a_complete_required_overlap(tmp_pa
         ],
         manifest_paths=["agent/codex_runtime.py"],
         ledger_rows=[
-            ("agent/codex_runtime.py", "port-as-config/plugin/skill", "agent/codex_runtime.py")
+            ("agent/codex_runtime.py", "discard", "agent/codex_runtime.py")
         ],
     )
 
@@ -1063,7 +1368,9 @@ def test_validate_conflicts_uses_complete_context_for_target_tracked_private_ups
             {"path": ".env.example", "side": "upstream", "status": "M", "overlap": True},
         ],
         manifest_paths=[],
-        ledger_rows=[(".env.example", "upstream-equivalent", ".env.example")],
+        ledger_rows=[
+            (".env.example", "equivalent", "upstream-equivalent", ".env.example")
+        ],
     )
     _write_upstream_equivalent_conflict_manifest(manifest, ".env.example")
 
@@ -1124,7 +1431,7 @@ def test_validate_conflicts_rejects_private_upstream_equivalent_not_tracked_at_t
             {"path": ".envrc", "side": "upstream", "status": "M", "overlap": True},
         ],
         manifest_paths=[],
-        ledger_rows=[(".envrc", "upstream-equivalent", ".envrc")],
+        ledger_rows=[(".envrc", "equivalent", "upstream-equivalent", ".envrc")],
     )
     _write_upstream_equivalent_conflict_manifest(manifest, ".envrc")
 

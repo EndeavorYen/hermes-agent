@@ -73,8 +73,8 @@ CATALOG = {
         "status": "present",
     },
     "visual-learning-audit": {
-        "test_path": "tests/agent/test_learning_mutations.py",
-        "status": "present",
+        "test_path": "tests/visual/test_promotion_policy.py",
+        "status": "planned",
     },
     "story-video": {
         "test_path": "tests/plugins/story_video/test_production_runner.py",
@@ -112,6 +112,7 @@ EXPECTED_CONTRACT_IDS = {
 PLANNED_LOCAL_CONTRACTS = {
     "external-turn-control",
     "visual-agent-mode",
+    "visual-learning-audit",
     "story-video",
     "toonflow-control",
 }

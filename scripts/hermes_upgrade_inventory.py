@@ -541,7 +541,7 @@ def _load_conflict_ledger(path: Path) -> tuple[list[dict[str, str]] | None, Vali
     return rows, ValidationResult([])
 
 
-def _manifest_conflict_claims(
+def _manifest_conflict_ownership(
     path: Path,
     *,
     inventory_path: Path,
@@ -549,7 +549,7 @@ def _manifest_conflict_claims(
     evidence_root: Path,
     base_sha: str,
     target_sha: str,
-) -> tuple[dict[str, int] | None, ValidationResult]:
+) -> tuple[dict[str, list[tuple[str, str]]] | None, ValidationResult]:
     try:
         lines = [
             line for line in path.read_text(encoding="utf-8").splitlines() if line.strip().startswith("|")
@@ -586,11 +586,13 @@ def _manifest_conflict_claims(
         base_sha=base_sha,
         target_sha=target_sha,
     )
-    claims: dict[str, int] = {}
+    ownership: dict[str, list[tuple[str, str]]] = {}
     for row in rows:
         for retained_path in _split_values(row["retained_paths"]):
-            claims[retained_path] = claims.get(retained_path, 0) + 1
-    return claims, manifest_result
+            ownership.setdefault(retained_path, []).append(
+                (row["contract_id"], row["classification"])
+            )
+    return ownership, manifest_result
 
 
 def _actual_overlap_paths(rows: Sequence[InventoryRow]) -> list[str]:
@@ -632,13 +634,13 @@ def validate_conflicts(
         return ValidationResult(context_errors)
 
     errors: list[str] = []
-    ledger_paths: dict[str, int] = {}
+    ledger_rows_by_path: dict[str, list[dict[str, str]]] = {}
     for row in ledger_rows:
         path = row["path"]
         if not path:
             continue
-        ledger_paths[path] = ledger_paths.get(path, 0) + 1
-        if ledger_paths[path] == 2:
+        ledger_rows_by_path.setdefault(path, []).append(row)
+        if len(ledger_rows_by_path[path]) == 2:
             errors.append(f"conflicts: duplicate ledger path {path!r}")
     for row in ledger_rows:
         path = row["path"]
@@ -651,7 +653,7 @@ def validate_conflicts(
         if row["decision"] and row["decision"] not in CLASSIFICATIONS:
             errors.append(f"conflicts: unsupported decision for {path!r}: {row['decision']!r}")
 
-    claims, manifest_result = _manifest_conflict_claims(
+    ownership, manifest_result = _manifest_conflict_ownership(
         manifest_path,
         inventory_path=inventory_path,
         repo=repo,
@@ -659,31 +661,83 @@ def validate_conflicts(
         base_sha=base_sha,
         target_sha=target_sha,
     )
-    if claims is None:
+    if ownership is None:
         errors.extend(manifest_result.errors)
         return ValidationResult(errors)
     errors.extend(manifest_result.errors)
 
     actual_path_set = set(_actual_overlap_paths(inventory_rows))
-    manifest_overlap_paths = actual_path_set.intersection(claims)
+    manifest_paths = set(ownership)
+    manifest_overlap_paths = actual_path_set.intersection(manifest_paths)
     required_audit_paths = {
         path
         for path in TASK5_REQUIRED_CONFLICT_PATHS
         if _git_has_blob(repo, f"{target_sha}:{path}")
     }
     for path in sorted(manifest_overlap_paths):
-        claim_count = claims.get(path, 0)
-        if claim_count > 1:
-            errors.append(f"conflicts: overlap path claimed more than once in manifest {path!r}")
-        if ledger_paths.get(path, 0) == 0:
+        if not ledger_rows_by_path.get(path):
             errors.append(f"conflicts: manifest overlap path missing from ledger {path!r}")
 
     for path in sorted(required_audit_paths - manifest_overlap_paths):
-        if ledger_paths.get(path, 0) == 0:
+        if not ledger_rows_by_path.get(path):
             errors.append(f"conflicts: required audit path missing from ledger {path!r}")
 
+    owned_ledger_paths = manifest_overlap_paths | required_audit_paths.intersection(
+        manifest_paths
+    )
+    for path in sorted(owned_ledger_paths):
+        manifest_owners = ownership[path]
+        unique_owner_rows = sorted(set(manifest_owners))
+        if len(manifest_owners) > len(unique_owner_rows):
+            errors.append(f"conflicts: overlap path claimed more than once in manifest {path!r}")
+        classifications = sorted({classification for _, classification in unique_owner_rows})
+        if len(classifications) > 1:
+            formatted = ", ".join(repr(classification) for classification in classifications)
+            errors.append(
+                f"conflicts: ambiguous manifest classifications for {path!r}: {formatted}"
+            )
+            continue
+        path_rows = ledger_rows_by_path.get(path, [])
+        if len(path_rows) != 1:
+            continue
+        ledger_row = path_rows[0]
+        expected_contract = ";".join(sorted({owner for owner, _ in unique_owner_rows}))
+        if ledger_row["local_contract"] != expected_contract:
+            errors.append(
+                f"conflicts: local_contract mismatch for {path!r}: "
+                f"expected {expected_contract!r}, got {ledger_row['local_contract']!r}"
+            )
+        if classifications and ledger_row["decision"] != classifications[0]:
+            errors.append(
+                f"conflicts: decision mismatch for {path!r}: "
+                f"expected {classifications[0]!r}, got {ledger_row['decision']!r}"
+            )
+
+    for path in sorted(required_audit_paths - manifest_paths):
+        path_rows = ledger_rows_by_path.get(path, [])
+        if len(path_rows) != 1:
+            continue
+        ledger_row = path_rows[0]
+        target_only = path not in actual_path_set and not _git_has_blob(
+            repo, f"{base_sha}:{path}"
+        )
+        expected_contract = (
+            "target-provided-required-audit" if target_only else "required-audit"
+        )
+        if ledger_row["local_contract"] != expected_contract:
+            errors.append(
+                f"conflicts: local_contract mismatch for required audit path {path!r}: "
+                f"expected {expected_contract!r}, got {ledger_row['local_contract']!r}"
+            )
+        if ledger_row["decision"] != "upstream-equivalent":
+            errors.append(
+                f"conflicts: decision mismatch for required audit path {path!r}: "
+                "expected 'upstream-equivalent', "
+                f"got {ledger_row['decision']!r}"
+            )
+
     required_paths = manifest_overlap_paths | required_audit_paths
-    for path in sorted(set(ledger_paths) - required_paths):
+    for path in sorted(set(ledger_rows_by_path) - required_paths):
         errors.append(f"conflicts: unexpected ledger path {path!r}")
     return ValidationResult(errors)
 
@@ -712,7 +766,7 @@ def validate_manifest(
 
     errors: list[str] = []
     seen: set[str] = set()
-    claimed_paths: dict[str, int] = {}
+    claimed_paths: dict[str, list[str]] = {}
     root = (repo_root or Path.cwd()) if check_paths else None
     inventory_rows: list[InventoryRow] | None = None
     local_paths: set[str] | None = None
@@ -761,11 +815,11 @@ def validate_manifest(
             ).errors
         )
         for retained_path in row.retained_paths:
-            claimed_paths[retained_path] = claimed_paths.get(retained_path, 0) + 1
+            claimed_paths.setdefault(retained_path, []).append(row.contract_id)
     if local_paths is not None:
         for local_path in sorted(local_paths):
-            claims = claimed_paths.get(local_path, 0)
-            if claims > 1:
+            owners = claimed_paths.get(local_path, [])
+            if len(owners) > len(set(owners)):
                 errors.append(
                     f"manifest: local inventory path classified more than once {local_path!r}"
                 )
