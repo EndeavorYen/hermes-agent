@@ -23,6 +23,7 @@ keep the exact logger name (``"agent.conversation_loop"``).
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.message_content import flatten_message_text
@@ -83,6 +84,7 @@ def finalize_turn(
     _turn_exit_reason,
     _pending_verification_response=None,
     _pending_verification_response_previewed=False,
+    turn_control=None,
 ):
     """Run the post-loop finalization and return the turn ``result`` dict.
 
@@ -539,6 +541,8 @@ def finalize_turn(
             logger.debug("turn-completion explainer failed: %s", _exp_err)
 
     _response_transformed = False
+    turn_control_status = "not_applicable"
+    turn_control_completed = True
 
     # Plugin hook: transform_llm_output
     # Fired once per turn after the tool-calling loop completes.
@@ -551,6 +555,15 @@ def finalize_turn(
                 "transform_llm_output",
                 response_text=final_response,
                 session_id=agent.session_id or "",
+                task_id=effective_task_id,
+                turn_id=turn_id,
+                exit_reason=str(_turn_exit_reason),
+                conversation_history=list(messages),
+                authoritative_turn_control=(
+                    dict(turn_control)
+                    if isinstance(turn_control, Mapping)
+                    else {}
+                ),
                 model=agent.model,
                 platform=getattr(agent, "platform", None) or "",
             )
@@ -559,6 +572,15 @@ def finalize_turn(
                     final_response = _hook_result
                     _response_transformed = True
                     break  # First non-empty string wins
+                if isinstance(_hook_result, Mapping):
+                    turn_control_status = str(
+                        _hook_result.get("turn_control_status")
+                        or _hook_result.get("status")
+                        or "applied"
+                    )
+                    if _hook_result.get("completed") is False:
+                        turn_control_completed = False
+                        completed = False
         except Exception as exc:
             logger.warning("transform_llm_output hook failed: %s", exc)
 
@@ -577,6 +599,11 @@ def finalize_turn(
                 user_message=original_user_message,
                 assistant_response=final_response,
                 conversation_history=list(messages),
+                authoritative_turn_control=(
+                    dict(turn_control)
+                    if isinstance(turn_control, Mapping)
+                    else {}
+                ),
                 model=agent.model,
                 platform=getattr(agent, "platform", None) or "",
             )
@@ -656,6 +683,10 @@ def finalize_turn(
         "estimated_cost_usd": agent.session_estimated_cost_usd,
         "cost_status": agent.session_cost_status,
         "cost_source": agent.session_cost_source,
+        "turn_control_finalization": {
+            "status": turn_control_status,
+            "completed": turn_control_completed,
+        },
         # Requested service tier (from request_overrides.extra_body), for
         # billing audits by callers like `hermes -z --usage-file`.
         "service_tier": (

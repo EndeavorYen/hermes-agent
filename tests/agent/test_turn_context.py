@@ -286,6 +286,28 @@ def test_applies_agent_side_effects():
     assert agent._current_turn_id
 
 
+def test_pre_llm_hook_preserves_opaque_turn_control_envelope(monkeypatch):
+    """The lifecycle host transports controller data without interpreting it."""
+    agent = _FakeAgent()
+    envelope = {"controller": "external", "request": {"opaque": True}}
+    seen: dict[str, object] = {}
+
+    def hook(name, **kwargs):
+        seen["name"] = name
+        seen["kwargs"] = kwargs
+        return [{"context": "controller context", "turn_control": envelope}]
+
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", hook)
+
+    ctx = _build(agent)
+
+    assert seen["name"] == "pre_llm_call"
+    assert ctx.plugin_user_context == "controller context"
+    assert ctx.turn_control == envelope
+
+
+
+
 
 
 
@@ -363,9 +385,6 @@ def test_between_turns_refresh_adds_late_tool_when_servers_registered():
 
     assert "mcp_x_tool" in agent.valid_tool_names
     assert any(t["function"]["name"] == "mcp_x_tool" for t in agent.tools)
-
-
-
 
 
 

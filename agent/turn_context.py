@@ -321,6 +321,9 @@ class TurnContext:
     should_review_memory: bool = False
     # Context contributed by ``pre_llm_call`` plugins (appended to user message).
     plugin_user_context: str = ""
+    # Opaque controller envelope returned by a lifecycle plugin. The host
+    # transports it to turn finalization but does not interpret its policy.
+    turn_control: Dict[str, Any] | None = None
     # External-memory prefetch result, reused across loop iterations.
     ext_prefetch_cache: str = ""
     # Turn-start preflight already proved an immediate retry ineffective.
@@ -1050,6 +1053,7 @@ def build_turn_context(
 
     # Plugin hook: pre_llm_call (context injected into user message, not system prompt).
     plugin_user_context = ""
+    turn_control: Dict[str, Any] | None = None
     try:
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
         _pre_results = _invoke_hook(
@@ -1080,8 +1084,12 @@ def build_turn_context(
             _spill_config_cached = None
         for r in _pre_results:
             _piece: str = ""
-            if isinstance(r, dict) and r.get("context"):
-                _piece = str(r["context"])
+            if isinstance(r, Mapping):
+                candidate = r.get("turn_control")
+                if turn_control is None and isinstance(candidate, Mapping):
+                    turn_control = dict(candidate)
+                if r.get("context"):
+                    _piece = str(r["context"])
             elif isinstance(r, str) and r.strip():
                 _piece = r
             else:
@@ -1262,6 +1270,7 @@ def build_turn_context(
         current_turn_user_idx=current_turn_user_idx,
         should_review_memory=should_review_memory,
         plugin_user_context=plugin_user_context,
+        turn_control=turn_control,
         ext_prefetch_cache=ext_prefetch_cache,
         preflight_compression_blocked=_preflight_compression_blocked,
     )
