@@ -746,10 +746,32 @@ def _write_owned_conflict_inputs(tmp_path, *, inventory_rows, manifest_rows, led
     return inventory, manifest, ledger
 
 
-def _assert_conflict_api_and_cli(inventory, manifest, ledger, context, expected_errors):
-    assert validate_conflicts(inventory, manifest, ledger, **context).errors == expected_errors
+def _run_manifest_cli(inventory, manifest, context):
+    return subprocess.run(
+        [
+            sys.executable,
+            "scripts/hermes_upgrade_inventory.py",
+            "validate-manifest",
+            str(manifest),
+            "--inventory",
+            str(inventory),
+            "--repo",
+            str(context["repo"]),
+            "--evidence-root",
+            str(context["evidence_root"]),
+            "--base-sha",
+            context["base_sha"],
+            "--target-sha",
+            context["target_sha"],
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
-    completed = subprocess.run(
+
+def _run_conflict_cli(inventory, manifest, ledger, context):
+    return subprocess.run(
         [
             sys.executable,
             "scripts/hermes_upgrade_inventory.py",
@@ -774,6 +796,25 @@ def _assert_conflict_api_and_cli(inventory, manifest, ledger, context, expected_
         check=False,
     )
 
+
+def _assert_manifest_api_and_cli(inventory, manifest, context, expected_errors):
+    assert validate_manifest(
+        manifest,
+        repo_root=context["repo"],
+        inventory_path=inventory,
+        **context,
+    ).errors == expected_errors
+
+    completed = _run_manifest_cli(inventory, manifest, context)
+    assert completed.returncode == int(bool(expected_errors))
+    assert completed.stdout == "".join(f"{error}\n" for error in expected_errors)
+    assert completed.stderr == ""
+
+
+def _assert_conflict_api_and_cli(inventory, manifest, ledger, context, expected_errors):
+    assert validate_conflicts(inventory, manifest, ledger, **context).errors == expected_errors
+
+    completed = _run_conflict_cli(inventory, manifest, ledger, context)
     assert completed.returncode == int(bool(expected_errors))
     assert completed.stdout == "".join(f"{error}\n" for error in expected_errors)
     assert completed.stderr == ""
@@ -806,6 +847,98 @@ def _write_upstream_equivalent_conflict_manifest(path, retained_path):
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
         f"| equivalent | upstream-equivalent | HEAD:agent/source.py->HEAD:agent/target.py | {retained_path} | tests/target_test.py | runtime/wiring.py | versionable | upstream owns the behavior | | | HEAD:agent/target.py | HEAD:docs/target.md | HEAD:tests/target_test.py | HEAD:runtime/wiring.py |\n"
     )
+
+
+def _local_only_shared_owner_inputs(tmp_path, classifications):
+    inventory, manifest, ledger = _write_owned_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/a.py", "side": "local", "status": "A", "overlap": False}
+        ],
+        manifest_rows=[
+            ("owner-a", classifications[0], ["agent/a.py"]),
+            ("owner-b", classifications[1], ["agent/a.py"]),
+        ],
+        ledger_rows=[
+            (
+                "agent/codex_runtime.py",
+                "required-audit",
+                "upstream-equivalent",
+                "agent/codex_runtime.py",
+            )
+        ],
+    )
+    context = _conflict_context(tmp_path, extra_paths=("agent/codex_runtime.py",))
+    return inventory, manifest, ledger, context
+
+
+def test_validate_manifest_api_rejects_local_only_conflicting_owner_classifications(tmp_path):
+    inventory, manifest, _, context = _local_only_shared_owner_inputs(
+        tmp_path,
+        ("discard", "port-as-config/plugin/skill"),
+    )
+
+    assert validate_manifest(
+        manifest,
+        repo_root=context["repo"],
+        inventory_path=inventory,
+        **context,
+    ).errors == [
+        "manifest: ambiguous classifications for retained path 'agent/a.py': 'discard', 'port-as-config/plugin/skill'"
+    ]
+
+
+def test_validate_manifest_cli_rejects_local_only_conflicting_owner_classifications(tmp_path):
+    inventory, manifest, _, context = _local_only_shared_owner_inputs(
+        tmp_path,
+        ("discard", "port-as-config/plugin/skill"),
+    )
+
+    completed = _run_manifest_cli(inventory, manifest, context)
+    assert completed.returncode == 1
+    assert completed.stdout == (
+        "manifest: ambiguous classifications for retained path 'agent/a.py': "
+        "'discard', 'port-as-config/plugin/skill'\n"
+    )
+    assert completed.stderr == ""
+
+
+def test_validate_conflicts_api_reuses_local_only_manifest_classification_ambiguity(tmp_path):
+    inventory, manifest, ledger, context = _local_only_shared_owner_inputs(
+        tmp_path,
+        ("discard", "port-as-config/plugin/skill"),
+    )
+
+    assert validate_conflicts(inventory, manifest, ledger, **context).errors == [
+        "manifest: ambiguous classifications for retained path 'agent/a.py': 'discard', 'port-as-config/plugin/skill'"
+    ]
+
+
+def test_validate_conflicts_cli_reuses_local_only_manifest_classification_ambiguity(tmp_path):
+    inventory, manifest, ledger, context = _local_only_shared_owner_inputs(
+        tmp_path,
+        ("discard", "port-as-config/plugin/skill"),
+    )
+
+    completed = _run_conflict_cli(inventory, manifest, ledger, context)
+    assert completed.returncode == 1
+    assert completed.stdout == (
+        "manifest: ambiguous classifications for retained path 'agent/a.py': "
+        "'discard', 'port-as-config/plugin/skill'\n"
+    )
+    assert completed.stderr == ""
+
+
+def test_local_only_same_classification_multi_owner_passes_manifest_and_conflicts_api_and_cli(
+    tmp_path,
+):
+    inventory, manifest, ledger, context = _local_only_shared_owner_inputs(
+        tmp_path,
+        ("discard", "discard"),
+    )
+
+    _assert_manifest_api_and_cli(inventory, manifest, context, [])
+    _assert_conflict_api_and_cli(inventory, manifest, ledger, context, [])
 
 
 def test_validate_conflicts_ignores_ordinary_overlap_without_a_manifest_contract(tmp_path):
@@ -987,7 +1120,7 @@ def test_validate_conflicts_api_and_cli_reject_ambiguous_owner_classifications(t
         ledger,
         _conflict_context(tmp_path),
         [
-            "conflicts: ambiguous manifest classifications for 'agent/kept.py': 'discard', 'port-as-config/plugin/skill'"
+            "manifest: ambiguous classifications for retained path 'agent/kept.py': 'discard', 'port-as-config/plugin/skill'"
         ],
     )
 

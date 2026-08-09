@@ -49,8 +49,8 @@ CATALOG = {
         "status": "present",
     },
     "slack-visual-reference-intake": {
-        "test_path": "tests/tools/test_slack_send_message_media.py",
-        "status": "present",
+        "test_path": "tests/gateway/test_visual_reference_context.py",
+        "status": "planned",
     },
     "restart-redelivery-dedupe": {
         "test_path": "tests/gateway/test_delivery_ledger.py",
@@ -111,6 +111,7 @@ EXPECTED_CONTRACT_IDS = {
 
 PLANNED_LOCAL_CONTRACTS = {
     "external-turn-control",
+    "slack-visual-reference-intake",
     "visual-agent-mode",
     "visual-learning-audit",
     "story-video",

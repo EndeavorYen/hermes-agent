@@ -692,10 +692,6 @@ def validate_conflicts(
             errors.append(f"conflicts: overlap path claimed more than once in manifest {path!r}")
         classifications = sorted({classification for _, classification in unique_owner_rows})
         if len(classifications) > 1:
-            formatted = ", ".join(repr(classification) for classification in classifications)
-            errors.append(
-                f"conflicts: ambiguous manifest classifications for {path!r}: {formatted}"
-            )
             continue
         path_rows = ledger_rows_by_path.get(path, [])
         if len(path_rows) != 1:
@@ -766,7 +762,7 @@ def validate_manifest(
 
     errors: list[str] = []
     seen: set[str] = set()
-    claimed_paths: dict[str, list[str]] = {}
+    claimed_paths: dict[str, list[tuple[str, str]]] = {}
     root = (repo_root or Path.cwd()) if check_paths else None
     inventory_rows: list[InventoryRow] | None = None
     local_paths: set[str] | None = None
@@ -815,10 +811,20 @@ def validate_manifest(
             ).errors
         )
         for retained_path in row.retained_paths:
-            claimed_paths.setdefault(retained_path, []).append(row.contract_id)
+            claimed_paths.setdefault(retained_path, []).append(
+                (row.contract_id, row.classification)
+            )
+    for retained_path, owner_rows in sorted(claimed_paths.items()):
+        classifications = sorted({classification for _, classification in owner_rows})
+        if len(classifications) > 1:
+            formatted = ", ".join(repr(classification) for classification in classifications)
+            errors.append(
+                f"manifest: ambiguous classifications for retained path {retained_path!r}: "
+                f"{formatted}"
+            )
     if local_paths is not None:
         for local_path in sorted(local_paths):
-            owners = claimed_paths.get(local_path, [])
+            owners = [owner for owner, _ in claimed_paths.get(local_path, [])]
             if len(owners) > len(set(owners)):
                 errors.append(
                     f"manifest: local inventory path classified more than once {local_path!r}"
