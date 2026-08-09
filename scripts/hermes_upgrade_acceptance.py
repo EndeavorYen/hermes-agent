@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import secrets
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
+
+import yaml
 
 if __package__ in {None, ""}:
     _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +33,10 @@ PRISTINE_TABLE_COLUMNS = (
     "Normalized assertion fingerprint",
     "Classification",
 )
+
+_REHEARSAL_DISABLED_PROVIDER = "rehearsal-disabled"
+_REHEARSAL_LOOPBACK_HOST = "127.0.0.1"
+_REHEARSAL_SINK_PROXY = "http://127.0.0.1:9"
 
 
 def _load_evidence(path: Path, label: str) -> tuple[dict[str, Any] | None, ValidationResult]:
@@ -147,12 +154,288 @@ def compare_baseline(pristine: Path, candidate: Path, candidate_sha: str) -> Val
     return ValidationResult(errors)
 
 
+def _known_gateway_platforms() -> set[str]:
+    """Return every built-in and bundled plugin messaging platform name."""
+    from gateway.config import Platform
+
+    names = {member.value for member in Platform}
+    plugin_root = Path(__file__).resolve().parents[1] / "plugins" / "platforms"
+    if plugin_root.is_dir():
+        for child in plugin_root.iterdir():
+            if child.is_dir() and (
+                (child / "plugin.yaml").is_file() or (child / "plugin.yml").is_file()
+            ):
+                names.add(child.name)
+    return names
+
+
+def _blank_external_urls(value: Any) -> Any:
+    """Remove configured HTTP(S) egress targets from a disposable config."""
+    if isinstance(value, dict):
+        for key, child in list(value.items()):
+            if key in {"provider", "model_provider"} and isinstance(child, str) and child:
+                value[key] = _REHEARSAL_DISABLED_PROVIDER
+            else:
+                value[key] = _blank_external_urls(child)
+        return value
+    if isinstance(value, list):
+        return [_blank_external_urls(child) for child in value]
+    if isinstance(value, str) and value.strip().lower().startswith(("http://", "https://")):
+        return ""
+    return value
+
+
+def _set_platform_state(block: dict[str, Any], *, enabled: bool, api_port: int) -> None:
+    block["enabled"] = enabled
+    block["gateway_restart_notification"] = False
+    if enabled:
+        block.update(
+            {
+                "host": _REHEARSAL_LOOPBACK_HOST,
+                "port": api_port,
+            }
+        )
+        extra = block.get("extra")
+        if not isinstance(extra, dict):
+            extra = {}
+            block["extra"] = extra
+        extra.update({"host": _REHEARSAL_LOOPBACK_HOST, "port": api_port})
+
+
+def _prepare_config(path: Path, api_port: int, api_key: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"rehearsal config must not be a symlink: {path}")
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"rehearsal config is unreadable: {path}") from exc
+    if loaded is None:
+        loaded = {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"rehearsal config must be a mapping: {path}")
+
+    config = _blank_external_urls(loaded)
+    platform_names = _known_gateway_platforms()
+
+    platforms = config.get("platforms")
+    if not isinstance(platforms, dict):
+        platforms = {}
+        config["platforms"] = platforms
+    for name in sorted(platform_names):
+        platform = platforms.get(name)
+        if not isinstance(platform, dict):
+            platform = {}
+            platforms[name] = platform
+        _set_platform_state(platform, enabled=name == "api_server", api_port=api_port)
+    platforms["api_server"]["key"] = api_key
+    platforms["api_server"]["extra"]["key"] = api_key
+
+    gateway = config.get("gateway")
+    if not isinstance(gateway, dict):
+        gateway = {}
+        config["gateway"] = gateway
+    gateway["multiplex_profiles"] = False
+    gateway_platforms = gateway.get("platforms")
+    if not isinstance(gateway_platforms, dict):
+        gateway_platforms = {}
+        gateway["platforms"] = gateway_platforms
+    for name, platform in list(gateway_platforms.items()):
+        if isinstance(platform, dict):
+            _set_platform_state(
+                platform, enabled=name == "api_server", api_port=api_port
+            )
+    api_server = gateway.get("api_server")
+    if not isinstance(api_server, dict):
+        api_server = {}
+        gateway["api_server"] = api_server
+    _set_platform_state(api_server, enabled=True, api_port=api_port)
+    api_server["key"] = api_key
+    api_server["extra"]["key"] = api_key
+
+    for name in platform_names:
+        direct = config.get(name)
+        if isinstance(direct, dict):
+            _set_platform_state(
+                direct, enabled=name == "api_server", api_port=api_port
+            )
+            if name == "api_server":
+                direct["key"] = api_key
+                direct["extra"]["key"] = api_key
+        nested = gateway.get(name)
+        if isinstance(nested, dict):
+            _set_platform_state(
+                nested, enabled=name == "api_server", api_port=api_port
+            )
+            if name == "api_server":
+                nested["key"] = api_key
+                nested["extra"]["key"] = api_key
+
+    providers = config.get("providers")
+    if not isinstance(providers, dict):
+        providers = {}
+        config["providers"] = providers
+    for name, provider in list(providers.items()):
+        if not isinstance(provider, dict):
+            provider = {}
+            providers[name] = provider
+        provider["enabled"] = False
+    providers.setdefault(_REHEARSAL_DISABLED_PROVIDER, {})["enabled"] = False
+
+    custom_providers = config.get("custom_providers")
+    if isinstance(custom_providers, list):
+        for provider in custom_providers:
+            if isinstance(provider, dict):
+                provider["enabled"] = False
+                for key in ("api", "url", "base_url", "api_key", "key_env"):
+                    if key in provider:
+                        provider[key] = ""
+
+    model = config.get("model")
+    if isinstance(model, str):
+        model = {"default": model}
+        config["model"] = model
+    if not isinstance(model, dict):
+        model = {}
+        config["model"] = model
+    model["provider"] = _REHEARSAL_DISABLED_PROVIDER
+    for section_name in ("fallback_model", "image_gen", "video_gen"):
+        section = config.get(section_name)
+        if isinstance(section, str):
+            section = {"model": section}
+            config[section_name] = section
+        if not isinstance(section, dict):
+            section = {}
+            config[section_name] = section
+        section["provider"] = _REHEARSAL_DISABLED_PROVIDER
+
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+        config["hooks"] = hooks
+    hooks["outbound"] = []
+
+    cron = config.get("cron")
+    if not isinstance(cron, dict):
+        cron = {}
+        config["cron"] = cron
+    cron["provider"] = ""
+    cron["model_provider"] = _REHEARSAL_DISABLED_PROVIDER
+    chronos = cron.get("chronos")
+    if not isinstance(chronos, dict):
+        chronos = {}
+        cron["chronos"] = chronos
+    for key in ("portal_url", "callback_url", "nas_jwks_url"):
+        chronos[key] = ""
+
+    model_catalog = config.get("model_catalog")
+    if not isinstance(model_catalog, dict):
+        model_catalog = {}
+        config["model_catalog"] = model_catalog
+    model_catalog["enabled"] = False
+    kanban = config.get("kanban")
+    if not isinstance(kanban, dict):
+        kanban = {}
+        config["kanban"] = kanban
+    kanban["dispatch_in_gateway"] = False
+
+    mode = path.stat().st_mode & 0o777
+    path.write_text(
+        yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    path.chmod(mode)
+
+
+def _pause_copied_jobs(path: Path) -> int:
+    if path.is_symlink():
+        raise ValueError(f"rehearsal jobs file must not be a symlink: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"rehearsal jobs file is unreadable: {path}") from exc
+    jobs = data if isinstance(data, list) else data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        raise ValueError(f"rehearsal jobs file has no jobs list: {path}")
+    paused = 0
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        job["enabled"] = False
+        job["state"] = "paused"
+        paused += 1
+    mode = path.stat().st_mode & 0o777
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.chmod(mode)
+    return paused
+
+
 def prepare_rehearsal(home: Path, api_port: int) -> dict[str, Any]:
-    """Create the isolated-home marker consumed by CLI-smoke and copy gates."""
+    """Make a copied Hermes home fail closed, with only a loopback API listener."""
+    if not 1 <= api_port <= 65535:
+        raise ValueError("rehearsal API port must be between 1 and 65535")
     home.mkdir(parents=True, exist_ok=True)
+    home = home.resolve()
+    api_key = secrets.token_urlsafe(32)
+
+    config_paths = [home / "config.yaml"]
+    profiles = home / "profiles"
+    if profiles.is_dir():
+        config_paths.extend(sorted(profiles.glob("*/config.yaml")))
+    prepared_configs = 0
+    for config_path in config_paths:
+        if config_path.is_file():
+            _prepare_config(config_path, api_port, api_key)
+            prepared_configs += 1
+
+    jobs_paths = [home / "cron" / "jobs.json"]
+    if profiles.is_dir():
+        jobs_paths.extend(sorted(profiles.glob("*/cron/jobs.json")))
+    paused_jobs = sum(
+        _pause_copied_jobs(jobs_path)
+        for jobs_path in jobs_paths
+        if jobs_path.is_file()
+    )
+
+    safe_env = home / ".env"
+    if safe_env.is_symlink():
+        raise ValueError(f"rehearsal .env must not be a symlink: {safe_env}")
+    safe_env.write_text(
+        "\n".join(
+            (
+                "# Generated for disposable offline rehearsal; copied secrets removed.",
+                "HERMES_SAFE_MODE=1",
+                "GATEWAY_MULTIPLEX_PROFILES=false",
+                "API_SERVER_ENABLED=true",
+                f"API_SERVER_HOST={_REHEARSAL_LOOPBACK_HOST}",
+                f"API_SERVER_PORT={api_port}",
+                f"API_SERVER_KEY={api_key}",
+                f"HTTP_PROXY={_REHEARSAL_SINK_PROXY}",
+                f"HTTPS_PROXY={_REHEARSAL_SINK_PROXY}",
+                f"ALL_PROXY={_REHEARSAL_SINK_PROXY}",
+                "NO_PROXY=127.0.0.1,localhost,::1",
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    safe_env.chmod(0o600)
+
+    for pending_update in (
+        home / ".update_pending.json",
+        home / ".update_pending.claimed.json",
+    ):
+        if pending_update.is_file() and not pending_update.is_symlink():
+            pending_update.unlink()
+
     result = {"api_port": api_port, "home": str(home), "isolated_home": True}
+    marker = {
+        **result,
+        "network_isolation": "loopback_api_only",
+        "prepared_config_count": prepared_configs,
+        "paused_job_count": paused_jobs,
+        "copied_secrets_removed": True,
+    }
     (home / "rehearsal.json").write_text(
-        json.dumps(result, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(marker, sort_keys=True) + "\n", encoding="utf-8"
     )
     return result
 

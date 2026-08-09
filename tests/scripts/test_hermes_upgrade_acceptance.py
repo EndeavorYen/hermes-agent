@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 from scripts.hermes_upgrade_acceptance import (
     compare_baseline,
     parse_test_log,
@@ -150,6 +152,102 @@ def test_prepare_rehearsal_marks_isolated_home_and_copied_home_gate(tmp_path):
         )
     )
     assert validate_copied_home(home).errors == []
+
+
+def test_prepare_rehearsal_disables_copied_network_and_provider_paths(tmp_path):
+    home = tmp_path / "isolated-home"
+    profile = home / "profiles" / "coder"
+    cron_dir = home / "cron"
+    profile.mkdir(parents=True)
+    cron_dir.mkdir()
+    copied_config = {
+        "model": {"provider": "openrouter", "default": "model-a"},
+        "fallback_model": {"provider": "anthropic", "model": "model-b"},
+        "providers": {
+            "openrouter": {"enabled": True, "base_url": "https://provider.invalid"},
+            "anthropic": {"enabled": True},
+        },
+        "platforms": {
+            "slack": {"enabled": True},
+            "api_server": {"enabled": True, "host": "0.0.0.0", "port": 9999},
+        },
+        "gateway": {
+            "multiplex_profiles": True,
+            "platforms": {"telegram": {"enabled": True}},
+            "webhook": {"enabled": True},
+        },
+        "slack": {"enabled": True},
+        "hooks": {
+            "outbound": [
+                {"url": "https://listener.invalid/events", "events": ["on_session_end"]}
+            ]
+        },
+        "image_gen": {"provider": "xai", "model": "image-model"},
+        "video_gen": {"provider": "xai", "model": "video-model"},
+        "cron": {
+            "provider": "chronos",
+            "model_provider": "openrouter",
+            "chronos": {
+                "portal_url": "https://portal.invalid",
+                "callback_url": "https://callback.invalid",
+                "nas_jwks_url": "https://jwks.invalid",
+            },
+        },
+    }
+    (home / "config.yaml").write_text(yaml.safe_dump(copied_config), encoding="utf-8")
+    (profile / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "model": {"provider": "openai-codex"},
+                "platforms": {"discord": {"enabled": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (home / ".env").write_text(
+        "SLACK_BOT_TOKEN=copied-secret\nOPENROUTER_API_KEY=copied-provider-secret\n",
+        encoding="utf-8",
+    )
+    (cron_dir / "jobs.json").write_text(
+        json.dumps({"jobs": [{"id": "copied-job", "enabled": True}]}) + "\n",
+        encoding="utf-8",
+    )
+
+    prepare_rehearsal(home, 19091)
+
+    prepared = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    prepared_profile = yaml.safe_load(
+        (profile / "config.yaml").read_text(encoding="utf-8")
+    )
+    assert prepared["platforms"]["slack"]["enabled"] is False
+    assert prepared["platforms"]["api_server"]["enabled"] is True
+    assert prepared["platforms"]["api_server"]["host"] == "127.0.0.1"
+    assert prepared["platforms"]["api_server"]["port"] == 19091
+    assert prepared["gateway"]["platforms"]["telegram"]["enabled"] is False
+    assert prepared["gateway"]["webhook"]["enabled"] is False
+    assert prepared["gateway"]["multiplex_profiles"] is False
+    assert prepared["slack"]["enabled"] is False
+    assert prepared["model"]["provider"] == "rehearsal-disabled"
+    assert prepared["fallback_model"]["provider"] == "rehearsal-disabled"
+    assert prepared["image_gen"]["provider"] == "rehearsal-disabled"
+    assert prepared["video_gen"]["provider"] == "rehearsal-disabled"
+    assert all(not block["enabled"] for block in prepared["providers"].values())
+    assert prepared["providers"]["rehearsal-disabled"]["enabled"] is False
+    assert prepared["hooks"]["outbound"] == []
+    assert prepared["cron"]["provider"] == ""
+    assert prepared["cron"]["model_provider"] == "rehearsal-disabled"
+    assert prepared["cron"]["chronos"]["portal_url"] == ""
+    assert prepared["cron"]["chronos"]["callback_url"] == ""
+    assert prepared["cron"]["chronos"]["nas_jwks_url"] == ""
+    assert prepared_profile["platforms"]["discord"]["enabled"] is False
+    assert prepared_profile["model"]["provider"] == "rehearsal-disabled"
+    prepared_env = (home / ".env").read_text(encoding="utf-8")
+    assert "copied-secret" not in prepared_env
+    assert "copied-provider-secret" not in prepared_env
+    assert "API_SERVER_KEY=" in prepared_env
+    assert "HERMES_SAFE_MODE=1" in prepared_env
+    jobs = json.loads((cron_dir / "jobs.json").read_text(encoding="utf-8"))["jobs"]
+    assert jobs == [{"id": "copied-job", "enabled": False, "state": "paused"}]
 
 
 def test_copied_home_rejects_dropped_cap_and_stale_migration_output(tmp_path):
