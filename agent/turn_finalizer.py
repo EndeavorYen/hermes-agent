@@ -551,28 +551,27 @@ def finalize_turn(
     if final_response and not interrupted:
         try:
             from hermes_cli.lifecycle import invoke_hook as _invoke_hook
-            _transform_results = _invoke_hook(
-                "transform_llm_output",
-                response_text=final_response,
-                session_id=agent.session_id or "",
-                task_id=effective_task_id,
-                turn_id=turn_id,
-                exit_reason=str(_turn_exit_reason),
-                conversation_history=list(messages),
-                authoritative_turn_control=(
-                    dict(turn_control)
-                    if isinstance(turn_control, Mapping)
-                    else {}
-                ),
-                model=agent.model,
-                platform=getattr(agent, "platform", None) or "",
-            )
+            _transform_kwargs = {
+                "response_text": final_response,
+                "session_id": agent.session_id or "",
+                "model": agent.model,
+                "platform": getattr(agent, "platform", None) or "",
+            }
+            if isinstance(turn_control, Mapping):
+                _transform_kwargs.update(
+                    task_id=effective_task_id,
+                    turn_id=turn_id,
+                    exit_reason=str(_turn_exit_reason),
+                    conversation_history=list(messages),
+                    authoritative_turn_control=dict(turn_control),
+                )
+            _transform_results = _invoke_hook("transform_llm_output", **_transform_kwargs)
             for _hook_result in _transform_results:
                 if isinstance(_hook_result, str) and _hook_result:
                     final_response = _hook_result
                     _response_transformed = True
                     break  # First non-empty string wins
-                if isinstance(_hook_result, Mapping):
+                if isinstance(turn_control, Mapping) and isinstance(_hook_result, Mapping):
                     turn_control_status = str(
                         _hook_result.get("turn_control_status")
                         or _hook_result.get("status")
@@ -591,22 +590,19 @@ def finalize_turn(
     if final_response and not interrupted:
         try:
             from hermes_cli.lifecycle import invoke_hook as _invoke_hook
-            _invoke_hook(
-                "post_llm_call",
-                session_id=agent.session_id,
-                task_id=effective_task_id,
-                turn_id=turn_id,
-                user_message=original_user_message,
-                assistant_response=final_response,
-                conversation_history=list(messages),
-                authoritative_turn_control=(
-                    dict(turn_control)
-                    if isinstance(turn_control, Mapping)
-                    else {}
-                ),
-                model=agent.model,
-                platform=getattr(agent, "platform", None) or "",
-            )
+            _post_kwargs = {
+                "session_id": agent.session_id,
+                "task_id": effective_task_id,
+                "turn_id": turn_id,
+                "user_message": original_user_message,
+                "assistant_response": final_response,
+                "conversation_history": list(messages),
+                "model": agent.model,
+                "platform": getattr(agent, "platform", None) or "",
+            }
+            if isinstance(turn_control, Mapping):
+                _post_kwargs["authoritative_turn_control"] = dict(turn_control)
+            _invoke_hook("post_llm_call", **_post_kwargs)
         except Exception as exc:
             logger.warning("post_llm_call hook failed: %s", exc)
 

@@ -7,6 +7,7 @@ lifecycle hooks.  It intentionally does not interpret controller policy.
 from types import SimpleNamespace
 
 from agent.turn_finalizer import finalize_turn
+from agent.turn_context import TurnContext
 
 
 class _Agent:
@@ -121,3 +122,89 @@ def test_opaque_controller_envelope_reaches_finalizer_status(monkeypatch):
     assert transform["authoritative_turn_control"] == envelope
     post = next(kwargs for name, kwargs in calls if name == "post_llm_call")
     assert post["authoritative_turn_control"] == envelope
+
+
+def test_mapping_transform_without_controller_preserves_normal_completion(monkeypatch):
+    """Nonstandard mappings cannot acquire controller semantics by accident."""
+
+    def hook(name, **_kwargs):
+        if name == "transform_llm_output":
+            return [{"turn_control_status": "blocked", "completed": False}]
+        return []
+
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", hook)
+
+    result = finalize_turn(
+        _Agent(),
+        final_response="host response",
+        api_call_count=1,
+        interrupted=False,
+        failed=False,
+        messages=[
+            {"role": "user", "content": "request"},
+            {"role": "assistant", "content": "host response"},
+        ],
+        conversation_history=[],
+        effective_task_id="task-1",
+        turn_id="turn-1",
+        user_message="request",
+        original_user_message="request",
+        _should_review_memory=False,
+        _turn_exit_reason="text_response(final)",
+    )
+
+    assert result["completed"] is True
+    assert result["turn_control_finalization"] == {
+        "status": "not_applicable",
+        "completed": True,
+    }
+
+
+def _capture_loop_finalizer(monkeypatch, turn_control):
+    """Run the real loop through its finalizer seam without a provider call."""
+    from agent import conversation_loop
+
+    context = TurnContext(
+        user_message="request",
+        original_user_message="request",
+        messages=[{"role": "user", "content": "request"}],
+        conversation_history=[],
+        active_system_prompt=None,
+        effective_task_id="task-1",
+        turn_id="turn-1",
+        current_turn_user_idx=0,
+        turn_control=turn_control,
+    )
+    captured = {}
+
+    monkeypatch.setattr(conversation_loop, "build_turn_context", lambda *_args, **_kwargs: context)
+
+    def finalizer(_agent, **kwargs):
+        captured.update(kwargs)
+        return {"final_response": None, "completed": True}
+
+    monkeypatch.setattr("agent.turn_finalizer.finalize_turn", finalizer)
+    agent = SimpleNamespace(
+        api_mode="chat_completions",
+        max_iterations=0,
+        iteration_budget=SimpleNamespace(remaining=0),
+        _budget_grace_call=False,
+    )
+    result = conversation_loop.run_conversation(agent, "request")
+
+    assert result == {"final_response": None, "completed": True}
+    return captured
+
+
+def test_conversation_loop_forwards_exact_opaque_turn_control_to_finalizer(monkeypatch):
+    envelope = {"controller": "external", "request": {"opaque": True}}
+
+    captured = _capture_loop_finalizer(monkeypatch, envelope)
+
+    assert captured["turn_control"] is envelope
+
+
+def test_conversation_loop_forwards_absent_turn_control_as_none(monkeypatch):
+    captured = _capture_loop_finalizer(monkeypatch, None)
+
+    assert captured["turn_control"] is None
