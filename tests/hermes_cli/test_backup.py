@@ -362,6 +362,32 @@ class TestImport:
             mode = (hermes_home / rel).stat().st_mode & 0o777
             assert mode == 0o600, f"{rel} restored with mode {oct(mode)}, expected 0o600"
 
+    def test_strips_single_snapshot_directory_prefix(self, tmp_path, monkeypatch):
+        """A quick-snapshot directory archive restores into HERMES_HOME itself."""
+        hermes_home = tmp_path / "destination"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        prefix = "20260809-110451-pre-v2026.8.3"
+        zip_path = tmp_path / "snapshot.zip"
+        self._make_backup_zip(
+            zip_path,
+            {
+                f"{prefix}/config.yaml": "model:\n  provider: openrouter\n",
+                f"{prefix}/.env": "HERMES_SAFE_MODE=1\n",
+                f"{prefix}/state.db": b"SQLite format 3\x00",
+            },
+        )
+
+        from hermes_cli.backup import run_import
+
+        run_import(Namespace(zipfile=str(zip_path), force=True))
+
+        assert (hermes_home / "config.yaml").read_text() == (
+            "model:\n  provider: openrouter\n"
+        )
+        assert not (hermes_home / prefix).exists()
+
 
 # ---------------------------------------------------------------------------
 # Round-trip test
@@ -454,6 +480,18 @@ class TestValidation:
             # Only directory entries (trailing slash)
             zf.writestr(".hermes/", "")
             zf.writestr(".hermes/skills/", "")
+        buf.seek(0)
+        with zipfile.ZipFile(buf, "r") as zf:
+            assert _detect_prefix(zf) == ""
+
+    def test_detect_prefix_rejects_absolute_archive_path(self):
+        """An absolute archive path is never treated as a safe wrapper."""
+        import io
+        from hermes_cli.backup import _detect_prefix
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("/config.yaml", "model: {}\n")
         buf.seek(0)
         with zipfile.ZipFile(buf, "r") as zf:
             assert _detect_prefix(zf) == ""
@@ -1242,7 +1280,5 @@ class TestMemoryProviderExternalPaths:
         assert (restored.stat().st_mode & 0o777) == 0o600
         # External state did NOT leak into HERMES_HOME.
         assert not (hermes_home / "_external").exists()
-
-
 
 

@@ -714,23 +714,37 @@ def _validate_backup_zip(zf: zipfile.ZipFile) -> tuple[bool, str]:
 def _detect_prefix(zf: zipfile.ZipFile) -> str:
     """Detect if the zip has a common directory prefix wrapping all entries.
 
-    Some tools zip as `.hermes/config.yaml` instead of `config.yaml`.
+    Some tools zip as `.hermes/config.yaml` instead of `config.yaml`, while
+    quick-snapshot tooling can use a timestamped directory name.  Strip a
+    directory only when every file is below it and a Hermes marker is directly
+    at that directory's root; a shared application directory such as
+    ``profiles/`` is not itself a wrapped Hermes home.
     Returns the prefix to strip (empty string if none).
     """
     names = [n for n in zf.namelist() if not n.endswith("/")]
     if not names:
         return ""
 
-    # Find common prefix
     parts_list = [Path(n).parts for n in names]
+    if any(len(parts) < 2 for parts in parts_list):
+        return ""
 
-    # Check if all entries share a common first directory
-    first_parts = {p[0] for p in parts_list if len(p) > 1}
-    if len(first_parts) == 1:
-        prefix = first_parts.pop()
-        # Only strip if it looks like a hermes dir name
-        if prefix in {".hermes", "hermes"}:
-            return prefix + "/"
+    first_parts = {parts[0] for parts in parts_list}
+    if len(first_parts) != 1:
+        return ""
+
+    prefix = next(iter(first_parts))
+    if (
+        prefix in {"", ".", ".."}
+        or Path(prefix).is_absolute()
+        or any(".." in parts for parts in parts_list)
+    ):
+        return ""
+
+    markers = {"config.yaml", ".env", "state.db"}
+    root_files = {parts[1] for parts in parts_list if len(parts) == 2}
+    if root_files & markers:
+        return prefix + "/"
 
     return ""
 
