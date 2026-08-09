@@ -1,17 +1,17 @@
 name: History Check
 
-# Rejects PRs whose branch has no common ancestor with main.
+# Rejects PRs whose branch has no common ancestor with its configured base.
 #
 # In May 2026 PR #25045 was merged from a branch that had been disconnected
-# from main's history (likely an accidental `git checkout --orphan` or
+# from its configured base's history (likely an accidental `git checkout --orphan` or
 # `.git/` re-init).  GitHub's merge UI does not refuse merges of unrelated
 # histories, so the PR landed cleanly with the intended one-file change —
-# but its parent-less root commit (413990c94) got grafted into main as a
+# but its parent-less root commit (413990c94) got grafted into the base as a
 # second root, and ~1500 files' worth of `git blame` history collapsed
 # onto that single commit.
 #
 # This check catches the failure mode by requiring `git merge-base` between
-# the PR head and main to be non-empty.
+# the PR head and configured PR base to be non-empty.
 
 on:
   workflow_call:
@@ -22,6 +22,10 @@ on:
         type: string
       base_sha:
         description: PR base commit SHA
+        required: true
+        type: string
+      head_sha:
+        description: Actual PR head commit SHA (never the synthetic merge ref)
         required: true
         type: string
     outputs:
@@ -42,31 +46,45 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0 # full history both sides for merge-base
+          ref: ${{ inputs.head_sha }}
 
       - id: merge-base-check
         name: Reject PRs with no common ancestor on the PR base
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          HEAD_SHA: ${{ inputs.head_sha }}
         run: |
-          BASE_REF="${{ inputs.base_ref }}"
-          BASE_SHA="${{ inputs.base_sha }}"
-          git fetch --no-tags origin "$BASE_REF"
-          git cat-file -e "${BASE_SHA}^{commit}"
+          if ! git check-ref-format --branch "$BASE_REF"; then
+            echo "::error::Configured base ref is invalid."
+            exit 1
+          fi
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            if ! [[ "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "::error::Configured commit SHA is invalid."
+              exit 1
+            fi
+          done
+          git fetch --no-tags origin -- "refs/heads/$BASE_REF"
+          git cat-file -e -- "${BASE_SHA}^{commit}"
+          git cat-file -e -- "${HEAD_SHA}^{commit}"
           # `git merge-base` exits non-zero AND prints nothing when the two
           # commits share no ancestor.  We check both conditions explicitly
           # so the failure message is clear regardless of which signal fires
           # first.
-          if ! BASE=$(git merge-base "$BASE_SHA" HEAD 2>/dev/null) || [ -z "$BASE" ]; then
+          if ! BASE=$(git merge-base -- "$BASE_SHA" "$HEAD_SHA" 2>/dev/null) || [ -z "$BASE" ]; then
             STATUS='[{"source":"unrelated histories","results":[{"kind":"action_required","title":"Unrelated histories","summary":"This PR has no common ancestor with its configured base branch.","detail":"","how_to_fix":"Rebase your changes onto the configured PR base, then push the repaired branch.\n"}]}]'
             echo "review_status=${STATUS}" >> "$GITHUB_OUTPUT"
             echo ""
             echo "::error::This PR has no common ancestor with ${BASE_REF}."
             echo ""
-            echo "Your branch's history is disconnected from main.  Common causes:"
+            echo "Your branch's history is disconnected from its configured PR base.  Common causes:"
             echo "  - the branch was created with 'git checkout --orphan'"
             echo "  - '.git/' was re-initialized at some point during the work"
             echo "  - the branch was force-pushed from an unrelated repository"
             echo ""
             echo "Merging an unrelated-history PR grafts a parent-less root commit"
-            echo "into main and collapses git blame for every file in that snapshot."
+            echo "into the configured PR base and collapses git blame for every file in that snapshot."
             echo "Reference: PR #25045 caused this and re-rooted blame on ~1500"
             echo "files to a single orphan commit."
             echo ""

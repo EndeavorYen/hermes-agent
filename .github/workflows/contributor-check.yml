@@ -11,6 +11,10 @@ on:
         description: PR base SHA or the pre-push SHA
         required: true
         type: string
+      head_sha:
+        description: Actual PR head SHA or pushed commit SHA
+        required: true
+        type: string
     outputs:
       review_status:
         description: "JSON array of review status objects"
@@ -29,22 +33,36 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           fetch-depth: 0  # Full history needed for git log
+          ref: ${{ inputs.head_sha }}
 
       - name: Check for unmapped contributor emails
         id: check-emails
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          HEAD_SHA: ${{ inputs.head_sha }}
         run: |
-          BASE_REF="${{ inputs.base_ref }}"
-          BASE_SHA="${{ inputs.base_sha }}"
+          if ! git check-ref-format --branch "$BASE_REF"; then
+            echo "::error::Configured base ref is invalid."
+            exit 1
+          fi
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            if ! [[ "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "::error::Configured commit SHA is invalid."
+              exit 1
+            fi
+          done
           if [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "No pre-push base SHA; skipping attribution diff for initial branch push."
             exit 0
           fi
-          git fetch --no-tags origin "$BASE_REF"
-          git cat-file -e "${BASE_SHA}^{commit}"
-          MERGE_BASE=$(git merge-base "$BASE_SHA" HEAD)
+          git fetch --no-tags origin -- "refs/heads/$BASE_REF"
+          git cat-file -e -- "${BASE_SHA}^{commit}"
+          git cat-file -e -- "${HEAD_SHA}^{commit}"
+          MERGE_BASE=$(git merge-base -- "$BASE_SHA" "$HEAD_SHA")
 
           # Find any new author emails in this PR's commits
-          NEW_EMAILS=$(git log ${MERGE_BASE}..HEAD --format='%ae' --no-merges | sort -u)
+          NEW_EMAILS=$(git log --format='%ae' --no-merges "${MERGE_BASE}..${HEAD_SHA}" | sort -u)
 
           if [ -z "$NEW_EMAILS" ]; then
             echo "No new commits to check."

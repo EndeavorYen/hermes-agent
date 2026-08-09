@@ -119,6 +119,7 @@ jobs:
     with:
       base_ref: ${{ github.event.pull_request.base.ref }}
       base_sha: ${{ github.event.pull_request.base.sha }}
+      head_sha: ${{ github.event.pull_request.head.sha || github.sha }}
 
   contributor-check:
     name: Check contributors
@@ -128,6 +129,7 @@ jobs:
     with:
       base_ref: ${{ github.event.pull_request.base.ref || github.ref_name }}
       base_sha: ${{ github.event.pull_request.base.sha || github.event.before }}
+      head_sha: ${{ github.event.pull_request.head.sha || github.sha }}
 
   uv-lockfile:
     name: Check uv.lock

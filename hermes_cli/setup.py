@@ -491,9 +491,15 @@ def _print_setup_summary(config: dict, hermes_home):
             from hermes_cli.plugins import _ensure_plugins_discovered
 
             _ensure_plugins_discovered()
-            for _p in list_providers():
-                if _p.name == "fal":
-                    continue
+            _configured_image_provider = config.get("image_gen", {}).get("provider")
+            if isinstance(_configured_image_provider, str) and _configured_image_provider.strip():
+                _candidates = [
+                    _p for _p in list_providers()
+                    if _p.name == _configured_image_provider.strip()
+                ]
+            else:
+                _candidates = [_p for _p in list_providers() if _p.name != "fal"]
+            for _p in _candidates:
                 try:
                     if _p.is_available():
                         _img_backend = _p.display_name
@@ -518,7 +524,15 @@ def _print_setup_summary(config: dict, hermes_home):
             from hermes_cli.plugins import _ensure_plugins_discovered as _ensure_plugins
             _ensure_plugins()
             _video_backend = None
-            for _vp in _list_video_providers():
+            _configured_video_provider = config.get("video_gen", {}).get("provider")
+            if isinstance(_configured_video_provider, str) and _configured_video_provider.strip():
+                _candidates = [
+                    _vp for _vp in _list_video_providers()
+                    if _vp.name == _configured_video_provider.strip()
+                ]
+            else:
+                _candidates = _list_video_providers()
+            for _vp in _candidates:
                 try:
                     if _vp.is_available():
                         _video_backend = _vp.display_name

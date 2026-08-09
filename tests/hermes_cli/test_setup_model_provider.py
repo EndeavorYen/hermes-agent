@@ -45,6 +45,29 @@ def _stub_tts(monkeypatch):
     monkeypatch.setattr("hermes_cli.setup.prompt_yes_no", lambda *a, **kw: False)
 
 
+def _unconfigured_subscription_features():
+    """A deterministic no-subscription readiness state for summary tests."""
+    features = {
+        key: NousFeatureState(
+            key=key,
+            label=key,
+            included_by_default=False,
+            available=False,
+            active=False,
+            managed_by_nous=False,
+            direct_override=False,
+            toolset_enabled=False,
+        )
+        for key in ("web", "image_gen", "video_gen", "tts", "stt", "browser", "modal")
+    }
+    return NousSubscriptionFeatures(
+        subscribed=False,
+        nous_auth_present=False,
+        provider_is_nous=False,
+        features=features,
+    )
+
+
 def _write_model_config(provider, base_url="", model_name="test-model"):
     """Simulate what a _model_flow_* function writes to disk."""
     cfg = load_config()
@@ -167,3 +190,52 @@ def test_setup_summary_local_browser_unavailable_without_chromium(
 
     assert "Browser Automation (Local browser)" not in output
     assert "agent-browser install --with-deps" in output
+
+
+def test_setup_summary_uses_configured_media_providers_without_fal_prerequisite(
+    tmp_path, monkeypatch, capsys
+):
+    """Selected Codex/xAI routes are ready without treating FAL as required.
+
+    This runs the actual v0.20 setup readiness summary rather than a parallel
+    helper. A healthy but unselected fallback must not replace the configured
+    image/video routes or appear in the missing-prerequisites report.
+    """
+    class Provider:
+        def __init__(self, name, display_name):
+            self.name = name
+            self.display_name = display_name
+
+        def is_available(self):
+            return True
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("FAL_KEY", raising=False)
+    monkeypatch.setattr(
+        "hermes_cli.setup.get_nous_subscription_features",
+        lambda _config: _unconfigured_subscription_features(),
+    )
+    monkeypatch.setattr("agent.auxiliary_client.get_available_vision_backends", lambda: [])
+    monkeypatch.setattr("hermes_cli.plugins._ensure_plugins_discovered", lambda: None)
+    monkeypatch.setattr(
+        "agent.image_gen_registry.list_providers",
+        lambda: [Provider("fal", "FAL"), Provider("openai-codex", "OpenAI (Codex auth)")],
+    )
+    monkeypatch.setattr(
+        "agent.video_gen_registry.list_providers",
+        lambda: [Provider("fal", "FAL"), Provider("xai", "xAI")],
+    )
+
+    _print_setup_summary(
+        {
+            "image_gen": {"provider": "openai-codex"},
+            "video_gen": {"provider": "xai"},
+        },
+        tmp_path,
+    )
+    output = capsys.readouterr().out
+
+    assert "Image Generation (OpenAI (Codex auth))" in output
+    assert "Video Generation (xAI)" in output
+    assert "FAL_KEY" not in output
+    assert "Video Generation (FAL)" not in output
