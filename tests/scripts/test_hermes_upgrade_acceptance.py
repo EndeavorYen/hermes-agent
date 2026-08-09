@@ -4,6 +4,7 @@ from scripts.hermes_upgrade_acceptance import (
     compare_baseline,
     parse_test_log,
     prepare_rehearsal,
+    main as acceptance_main,
     validate_copied_home,
     validate_pristine,
 )
@@ -84,4 +85,111 @@ def test_prepare_rehearsal_marks_isolated_home_and_copied_home_gate(tmp_path):
             }
         )
     )
+    assert validate_copied_home(home).errors == ["copied-home: missing source_config"]
+
+    (home / "before.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 23,
+                "delegation": {"max_async_children": 3, "max_concurrent_children": 3},
+            }
+        )
+    )
+    (home / "after.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 33,
+                "delegation": {"max_concurrent_children": 3},
+            }
+        )
+    )
+    (home / "migration.json").write_text(
+        json.dumps({"candidate_sha": "candidate", "migration_status": "passed"})
+    )
+    (home / "copied-home.json").write_text(
+        json.dumps(
+            {
+                "candidate_sha": "candidate",
+                "source_config": "before.json",
+                "destination_config": "after.json",
+                "migration_output": "migration.json",
+            }
+        )
+    )
     assert validate_copied_home(home).errors == []
+
+
+def test_copied_home_rejects_dropped_cap_and_stale_migration_output(tmp_path):
+    home = tmp_path / "copied-home"
+    home.mkdir()
+    (home / "before.json").write_text(
+        json.dumps({"schema_version": 23, "delegation": {"max_async_children": 3}})
+    )
+    (home / "after.json").write_text(
+        json.dumps({"schema_version": 33, "delegation": {}})
+    )
+    (home / "migration.json").write_text(
+        json.dumps({"candidate_sha": "older", "migration_status": "passed"})
+    )
+    (home / "copied-home.json").write_text(
+        json.dumps(
+            {
+                "candidate_sha": "candidate",
+                "source_config": "before.json",
+                "destination_config": "after.json",
+                "migration_output": "migration.json",
+            }
+        )
+    )
+
+    assert validate_copied_home(home).errors == [
+        "copied-home: destination max_concurrent_children is not 3",
+        "copied-home: migration output candidate_sha 'older' does not match 'candidate'",
+    ]
+
+
+def test_copied_home_requires_source_cap_evidence(tmp_path):
+    home = tmp_path / "copied-home"
+    home.mkdir()
+    (home / "before.json").write_text(
+        json.dumps({"schema_version": 23, "delegation": {}})
+    )
+    (home / "after.json").write_text(
+        json.dumps({"schema_version": 33, "delegation": {"max_concurrent_children": 3}})
+    )
+    (home / "migration.json").write_text(
+        json.dumps({"candidate_sha": "candidate", "migration_status": "passed"})
+    )
+    (home / "copied-home.json").write_text(
+        json.dumps(
+            {
+                "candidate_sha": "candidate",
+                "source_config": "before.json",
+                "destination_config": "after.json",
+                "migration_output": "migration.json",
+            }
+        )
+    )
+
+    assert validate_copied_home(home).errors == [
+        "copied-home: source max_async_children is not 3"
+    ]
+
+
+def test_parse_test_log_cli_normalizes_missing_input(tmp_path, capsys):
+    exit_code = acceptance_main(
+        [
+            "parse-test-log",
+            "--log",
+            str(tmp_path / "missing.log"),
+            "--exit-code",
+            str(tmp_path / "missing.exit"),
+            "--candidate-sha",
+            "candidate",
+            "--json",
+            str(tmp_path / "out.json"),
+        ]
+    )
+
+    assert exit_code == 1
+    assert capsys.readouterr().out == "parse-test-log: malformed input\n"

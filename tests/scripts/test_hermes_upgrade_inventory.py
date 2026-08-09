@@ -2,6 +2,7 @@ import json
 
 from scripts.hermes_upgrade_inventory import (
     ManifestRow,
+    InventoryRow,
     collect_inventory,
     inventory_json,
     validate_manifest,
@@ -12,9 +13,9 @@ from scripts.hermes_upgrade_inventory import (
 def test_manifest_rejects_unknown_classification(tmp_path):
     manifest = tmp_path / "manifest.md"
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition |\n"
-        "|---|---|---|---|---|---|---|---|\n"
-        "| slack-media | keep-forever | cron | gateway/delivery.py | tests/gateway/test_delivery.py | rehearsal | local-only | none |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "|---|---|---|---|---|---|---|---|---|---|\n"
+        "| slack-media | keep-forever | cron | gateway/delivery.py | tests/gateway/test_delivery.py | rehearsal | local-only | none | | |\n"
     )
 
     assert validate_manifest(manifest).errors == [
@@ -45,10 +46,10 @@ def test_manifest_rejects_duplicate_unknown_and_private_artifacts(tmp_path):
     source_path.write_text("# versionable source module\n")
     manifest = tmp_path / "manifest.md"
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition |\n"
-        "|---|---|---|---|---|---|---|---|\n"
-        "| media | discard | | state.db | | | local-only | |\n"
-        "| media | upstream-equivalent | | cache/run.json; gateway/delivery_ledger.py | | | versionable | |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "|---|---|---|---|---|---|---|---|---|---|\n"
+        "| media | discard | | state.db | | | local-only | | | |\n"
+        "| media | upstream-equivalent | | cache/run.json; gateway/delivery_ledger.py | | | versionable | | | |\n"
     )
 
     assert validate_manifest(manifest, repo_root=tmp_path).errors == [
@@ -62,9 +63,9 @@ def test_manifest_rejects_duplicate_unknown_and_private_artifacts(tmp_path):
 def test_manifest_rejects_missing_columns_and_missing_versionable_paths(tmp_path):
     manifest = tmp_path / "manifest.md"
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy |\n"
-        "|---|---|---|---|---|---|---|\n"
-        "| turn | port-core-required | cron | agent/missing.py | tests/missing.py | rehearsal | versionable |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | upstream_equivalent_search | pristine_failure_test |\n"
+        "|---|---|---|---|---|---|---|---|---|\n"
+        "| turn | port-core-required | cron | agent/missing.py | tests/missing.py | rehearsal | versionable | search | tests/pristine.py |\n"
     )
 
     assert validate_manifest(manifest, repo_root=tmp_path).errors == [
@@ -75,6 +76,59 @@ def test_manifest_rejects_missing_columns_and_missing_versionable_paths(tmp_path
 def test_manifest_missing_from_disk_is_a_normalized_validation_error(tmp_path):
     assert validate_manifest(tmp_path / "missing.md").errors == [
         "manifest: evidence does not exist"
+    ]
+
+
+def test_core_port_requires_upstream_search_and_pristine_failure_test(tmp_path):
+    for relative_path in ("agent/turn_control.py", "tests/turn_control.py"):
+        path = tmp_path / relative_path
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("# evidence\n")
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "|---|---|---|---|---|---|---|---|---|---|\n"
+        "| turn-control | port-core-required | cron | agent/turn_control.py | tests/turn_control.py | rehearsal | versionable | remove after upstream | | |\n"
+    )
+
+    assert validate_manifest(manifest, repo_root=tmp_path).errors == [
+        "turn-control: port-core-required requires upstream_equivalent_search and pristine_failure_test"
+    ]
+
+
+def test_manifest_inventory_requires_one_classification_per_local_path(tmp_path):
+    for relative_path in ("agent/a.py", "agent/b.py"):
+        path = tmp_path / relative_path
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("# source\n")
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        inventory_json(
+            [
+                InventoryRow("agent/a.py", "local", "A", False),
+                InventoryRow("agent/b.py", "local", "A", False),
+            ]
+        )
+    )
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "|---|---|---|---|---|---|---|---|---|---|\n"
+        "| a | discard | | agent/a.py | | | versionable | | | |\n"
+    )
+
+    assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == [
+        "manifest: local inventory path unclassified 'agent/b.py'"
+    ]
+
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "|---|---|---|---|---|---|---|---|---|---|\n"
+        "| a | discard | | agent/a.py; agent/b.py | | | versionable | | | |\n"
+        "| b | discard | | agent/b.py | | | versionable | | | |\n"
+    )
+    assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == [
+        "manifest: local inventory path classified more than once 'agent/b.py'"
     ]
 
 

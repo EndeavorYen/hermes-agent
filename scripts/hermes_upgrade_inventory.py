@@ -26,6 +26,8 @@ MANIFEST_COLUMNS = (
     "runtime_evidence",
     "privacy",
     "exit_condition",
+    "upstream_equivalent_search",
+    "pristine_failure_test",
 )
 MEDIA_EXTENSIONS = {
     ".avi",
@@ -63,6 +65,8 @@ class ManifestRow:
     runtime_evidence: str
     privacy: str
     exit_condition: str
+    upstream_equivalent_search: str = ""
+    pristine_failure_test: str = ""
 
 
 @dataclass(frozen=True)
@@ -129,8 +133,22 @@ def validate_row(row: ManifestRow, repo_root: Path | None = None) -> ValidationR
         errors.append(
             f"{row.contract_id}: port-core-required requires callers, tests, runtime_evidence, and exit_condition"
         )
+    elif row.classification == "port-core-required" and not row.retained_paths:
+        errors.append(f"{row.contract_id}: port-core-required requires retained_paths")
+    elif row.classification == "port-core-required" and not all(
+        [row.upstream_equivalent_search, row.pristine_failure_test]
+    ):
+        errors.append(
+            f"{row.contract_id}: port-core-required requires upstream_equivalent_search and pristine_failure_test"
+        )
     if row.classification == "upstream-equivalent" and not row.callers:
         errors.append(f"{row.contract_id}: upstream-equivalent requires callers")
+    elif row.classification == "upstream-equivalent" and not all(
+        [row.tests, row.runtime_evidence, row.upstream_equivalent_search]
+    ):
+        errors.append(
+            f"{row.contract_id}: upstream-equivalent requires tests, runtime_evidence, and upstream_equivalent_search"
+        )
 
     root = repo_root
     for retained_path in row.retained_paths:
@@ -146,7 +164,35 @@ def validate_row(row: ManifestRow, repo_root: Path | None = None) -> ValidationR
     return ValidationResult(errors)
 
 
-def validate_manifest(path: Path, repo_root: Path | None = None) -> ValidationResult:
+def _load_inventory(path: Path) -> tuple[list[InventoryRow] | None, ValidationResult]:
+    try:
+        raw_rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, ValidationResult(["inventory: malformed evidence"])
+    if not isinstance(raw_rows, list):
+        return None, ValidationResult(["inventory: malformed evidence"])
+    rows: list[InventoryRow] = []
+    for raw_row in raw_rows:
+        if not isinstance(raw_row, dict) or set(raw_row) != {
+            "overlap",
+            "path",
+            "side",
+            "status",
+        }:
+            return None, ValidationResult(["inventory: malformed evidence"])
+        if not isinstance(raw_row["path"], str) or not raw_row["path"]:
+            return None, ValidationResult(["inventory: malformed evidence"])
+        if raw_row["side"] not in {"local", "upstream"}:
+            return None, ValidationResult(["inventory: malformed evidence"])
+        if not isinstance(raw_row["status"], str) or not isinstance(raw_row["overlap"], bool):
+            return None, ValidationResult(["inventory: malformed evidence"])
+        rows.append(InventoryRow(**raw_row))
+    return rows, ValidationResult([])
+
+
+def validate_manifest(
+    path: Path, repo_root: Path | None = None, inventory_path: Path | None = None
+) -> ValidationResult:
     """Validate a contract manifest and every filesystem claim it makes."""
     try:
         headers, raw_rows = parse_markdown_table(path)
@@ -160,6 +206,7 @@ def validate_manifest(path: Path, repo_root: Path | None = None) -> ValidationRe
 
     errors: list[str] = []
     seen: set[str] = set()
+    claimed_paths: dict[str, int] = {}
     root = repo_root or Path.cwd()
     for values in raw_rows:
         row = ManifestRow(
@@ -171,6 +218,8 @@ def validate_manifest(path: Path, repo_root: Path | None = None) -> ValidationRe
             runtime_evidence=values["runtime_evidence"],
             privacy=values["privacy"],
             exit_condition=values["exit_condition"],
+            upstream_equivalent_search=values["upstream_equivalent_search"],
+            pristine_failure_test=values["pristine_failure_test"],
         )
         if not row.contract_id:
             errors.append("manifest: empty contract_id")
@@ -178,6 +227,23 @@ def validate_manifest(path: Path, repo_root: Path | None = None) -> ValidationRe
             errors.append(f"{row.contract_id}: duplicate contract_id")
         seen.add(row.contract_id)
         errors.extend(validate_row(row, root).errors)
+        for retained_path in row.retained_paths:
+            claimed_paths[retained_path] = claimed_paths.get(retained_path, 0) + 1
+    if inventory_path is not None:
+        inventory_rows, inventory_result = _load_inventory(inventory_path)
+        errors.extend(inventory_result.errors)
+        if inventory_rows is not None:
+            local_paths = {
+                row.path for row in inventory_rows if row.side == "local" and row.status != "D"
+            }
+            for local_path in sorted(local_paths):
+                claims = claimed_paths.get(local_path, 0)
+                if claims == 0:
+                    errors.append(f"manifest: local inventory path unclassified {local_path!r}")
+                elif claims > 1:
+                    errors.append(
+                        f"manifest: local inventory path classified more than once {local_path!r}"
+                    )
     return ValidationResult(errors)
 
 
@@ -229,11 +295,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     inventory.add_argument("--upstream-ref", required=True)
     manifest = subcommands.add_parser("validate-manifest")
     manifest.add_argument("path", type=Path)
+    manifest.add_argument("--inventory", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "inventory":
         print(inventory_json(collect_inventory(local_ref=args.local_ref, upstream_ref=args.upstream_ref)))
         return 0
-    result = validate_manifest(args.path)
+    result = validate_manifest(args.path, inventory_path=args.inventory)
     for error in result.errors:
         print(error)
     return int(bool(result.errors))

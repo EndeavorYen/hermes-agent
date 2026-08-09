@@ -105,16 +105,47 @@ def validate_copied_home(home: Path) -> ValidationResult:
         return ValidationResult(["copied-home: malformed copied-home.json"])
     if not isinstance(data, dict):
         return ValidationResult(["copied-home: malformed copied-home.json"])
-    required = {
-        "source_schema_version": 23,
-        "target_schema_version": 33,
-        "migration_status": "passed",
-    }
-    errors = [
-        f"copied-home: required {key} is {value!r}"
-        for key, value in required.items()
-        if data.get(key) != value
-    ]
+    for key in ("source_config", "destination_config", "migration_output"):
+        if not isinstance(data.get(key), str) or not data[key]:
+            return ValidationResult([f"copied-home: missing {key}"])
+    candidate_sha = data.get("candidate_sha")
+    if not isinstance(candidate_sha, str) or not candidate_sha:
+        return ValidationResult(["copied-home: missing candidate_sha"])
+    try:
+        source = json.loads((home / data["source_config"]).read_text(encoding="utf-8"))
+        destination = json.loads(
+            (home / data["destination_config"]).read_text(encoding="utf-8")
+        )
+        migration = json.loads(
+            (home / data["migration_output"]).read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return ValidationResult(["copied-home: malformed config evidence"])
+    if not all(isinstance(item, dict) for item in (source, destination, migration)):
+        return ValidationResult(["copied-home: malformed config evidence"])
+
+    errors: list[str] = []
+    if source.get("schema_version") != 23:
+        errors.append("copied-home: source schema_version is not 23")
+    source_delegation = source.get("delegation")
+    if not isinstance(source_delegation, dict) or source_delegation.get("max_async_children") != 3:
+        errors.append("copied-home: source max_async_children is not 3")
+    if destination.get("schema_version") != 33:
+        errors.append("copied-home: destination schema_version is not 33")
+    destination_delegation = destination.get("delegation")
+    if not isinstance(destination_delegation, dict):
+        errors.append("copied-home: destination delegation is missing")
+    else:
+        if "max_async_children" in destination_delegation:
+            errors.append("copied-home: destination retains max_async_children")
+        if destination_delegation.get("max_concurrent_children") != 3:
+            errors.append("copied-home: destination max_concurrent_children is not 3")
+    if migration.get("migration_status") != "passed":
+        errors.append("copied-home: migration output is not passed")
+    if migration.get("candidate_sha") != candidate_sha:
+        errors.append(
+            f"copied-home: migration output candidate_sha {migration.get('candidate_sha')!r} does not match {candidate_sha!r}"
+        )
     return ValidationResult(errors)
 
 
@@ -220,7 +251,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "validate-matrix":
         return _print_result(validate_matrix(args.path))
     if args.command == "parse-test-log":
-        parse_test_log(args.log, args.exit_code, args.candidate_sha, args.json)
+        try:
+            parse_test_log(args.log, args.exit_code, args.candidate_sha, args.json)
+        except (OSError, UnicodeError, ValueError):
+            print("parse-test-log: malformed input")
+            return 1
         return 0
     if args.command == "list-failures":
         values, result = list_failures(args.path)
