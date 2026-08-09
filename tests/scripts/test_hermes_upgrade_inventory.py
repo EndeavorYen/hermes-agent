@@ -6,14 +6,39 @@ from pathlib import Path
 import pytest
 
 from scripts.hermes_upgrade_inventory import (
-    ManifestRow,
     InventoryRow,
+    ManifestRow,
     collect_inventory,
     inventory_json,
     validate_conflicts,
     validate_manifest,
     validate_row,
 )
+
+
+REQUIRED_AUDIT_PATHS = {
+    ".github/workflows/ci.yml",
+    "agent/codex_runtime.py",
+    "agent/codex_responses_adapter.py",
+    "agent/memory_manager.py",
+    "agent/memory_provider.py",
+    "agent/turn_finalizer.py",
+    "agent/transports/codex_app_server.py",
+    "agent/transports/codex_app_server_session.py",
+    "cron/scheduler.py",
+    "gateway/delivery.py",
+    "gateway/delivery_ledger.py",
+    "gateway/readiness.py",
+    "gateway/run.py",
+    "hermes_cli/config.py",
+    "hermes_cli/config_migrations.py",
+    "hermes_cli/service_manager.py",
+    "plugins/platforms/slack/adapter.py",
+    "scripts/run_tests.sh",
+    "tools/image_generation_tool.py",
+    "tools/send_message_tool.py",
+    "tools/video_generation_tool.py",
+}
 
 
 def _repo_with_evidence(tmp_path, *, extra_paths=()):
@@ -391,7 +416,7 @@ def test_core_port_requires_upstream_search_and_pristine_failure_test(tmp_path):
     ]
 
 
-def test_manifest_inventory_requires_one_classification_per_local_path(tmp_path):
+def test_manifest_inventory_allows_unclaimed_paths_but_rejects_duplicate_claims(tmp_path):
     for relative_path in ("agent/a.py", "agent/b.py"):
         path = tmp_path / relative_path
         path.parent.mkdir(exist_ok=True)
@@ -412,9 +437,7 @@ def test_manifest_inventory_requires_one_classification_per_local_path(tmp_path)
         "| a | discard | | agent/a.py | | | versionable | | | | | | | |\n"
     )
 
-    assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == [
-        "manifest: local inventory path unclassified 'agent/b.py'"
-    ]
+    assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == []
 
     manifest.write_text(
         "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
@@ -424,6 +447,19 @@ def test_manifest_inventory_requires_one_classification_per_local_path(tmp_path)
     )
     assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == [
         "manifest: local inventory path classified more than once 'agent/b.py'"
+    ]
+
+
+def test_manifest_rejects_remaining_local_delta_catch_all(tmp_path):
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        "| remaining-local-delta | port-as-config/plugin/skill | repository dump | | | none | versionable | none | | | | | | |\n"
+    )
+
+    assert validate_manifest(manifest, repo_root=tmp_path).errors == [
+        "manifest: synthetic catch-all contract_id 'remaining-local-delta' is not allowed"
     ]
 
 
@@ -683,16 +719,16 @@ def _write_conflict_inputs(tmp_path, *, inventory_rows, manifest_paths, ledger_r
     return inventory, manifest, ledger
 
 
-def _conflict_context(tmp_path):
+def _conflict_context(tmp_path, *, extra_paths=()):
     repo, sha = _repo_with_evidence(
         tmp_path,
         extra_paths=(
             "agent/a.py",
             "agent/b.py",
-            "agent/codex_runtime.py",
             "agent/kept.py",
             "agent/untracked.py",
-        ),
+        )
+        + tuple(extra_paths),
     )
     evidence_root = tmp_path / "evidence"
     evidence_root.mkdir()
@@ -712,7 +748,7 @@ def _write_upstream_equivalent_conflict_manifest(path, retained_path):
     )
 
 
-def test_validate_conflicts_requires_every_non_deleted_overlap_once_and_manifest_claim(tmp_path):
+def test_validate_conflicts_ignores_ordinary_overlap_without_a_manifest_contract(tmp_path):
     inventory, manifest, ledger = _write_conflict_inputs(
         tmp_path,
         inventory_rows=[
@@ -720,12 +756,84 @@ def test_validate_conflicts_requires_every_non_deleted_overlap_once_and_manifest
             {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
             {"path": "agent/deleted.py", "side": "local", "status": "D", "overlap": True},
             {"path": "agent/deleted.py", "side": "upstream", "status": "M", "overlap": True},
+            {"path": "agent/b.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/b.py", "side": "upstream", "status": "M", "overlap": True},
         ],
         manifest_paths=["agent/kept.py"],
         ledger_rows=[("agent/kept.py", "port-as-config/plugin/skill", "agent/kept.py")],
     )
 
     assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == []
+
+
+def test_validate_conflicts_requires_each_manifest_referenced_overlap_once(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/a.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/a.py", "side": "upstream", "status": "M", "overlap": True},
+            {"path": "agent/b.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/b.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_paths=["agent/a.py", "agent/b.py"],
+        ledger_rows=[("agent/a.py", "port-as-config/plugin/skill", "agent/a.py")],
+    )
+
+    assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == [
+        "conflicts: manifest overlap path missing from ledger 'agent/b.py'"
+    ]
+
+
+def test_validate_conflicts_requires_target_present_audit_paths_including_target_only(tmp_path):
+    base_paths = REQUIRED_AUDIT_PATHS - {"hermes_cli/config_migrations.py"}
+    repo, base_sha = _repo_with_evidence(tmp_path, extra_paths=tuple(sorted(base_paths)))
+    target_only = repo / "hermes_cli" / "config_migrations.py"
+    target_only.parent.mkdir(exist_ok=True)
+    target_only.write_text("# target-only audit path\n")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "hermes_cli/config_migrations.py"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "target-only audit path"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    target_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_paths=[],
+        ledger_rows=[
+            (path, "upstream-equivalent", path)
+            for path in sorted(base_paths)
+        ],
+    )
+    context = {
+        "repo": repo,
+        "evidence_root": tmp_path / "evidence",
+        "base_sha": base_sha,
+        "target_sha": target_sha,
+    }
+    context["evidence_root"].mkdir()
+
+    assert validate_conflicts(inventory, manifest, ledger, **context).errors == [
+        "conflicts: required audit path missing from ledger 'hermes_cli/config_migrations.py'"
+    ]
+
+    ledger.write_text(
+        ledger.read_text()
+        + "| hermes_cli/config_migrations.py | target-only | config-migrations | upstream-equivalent | hermes_cli/config_migrations.py | scripts/run_tests.sh tests/hermes_cli/test_config.py -q | remove after Task 11 copied-home migration proof |\n"
+    )
+    assert validate_conflicts(inventory, manifest, ledger, **context).errors == []
 
 
 def test_validate_conflicts_requires_complete_manifest_validation_context(tmp_path):
@@ -776,7 +884,7 @@ def test_validate_conflicts_uses_context_shas_for_required_non_overlap_audit_pat
     ).errors == []
 
 
-def test_validate_conflicts_rejects_duplicate_missing_unclaimed_and_unsupported_rows(tmp_path):
+def test_validate_conflicts_rejects_duplicate_and_unsupported_rows(tmp_path):
     inventory, manifest, ledger = _write_conflict_inputs(
         tmp_path,
         inventory_rows=[
@@ -795,9 +903,6 @@ def test_validate_conflicts_rejects_duplicate_missing_unclaimed_and_unsupported_
     assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == [
         "conflicts: duplicate ledger path 'agent/a.py'",
         "conflicts: unsupported decision for 'agent/a.py': 'not-a-decision'",
-        "manifest: local inventory path unclassified 'agent/b.py'",
-        "conflicts: overlap path missing from manifest 'agent/b.py'",
-        "conflicts: overlap path missing from ledger 'agent/b.py'",
     ]
 
 
@@ -902,7 +1007,7 @@ def test_validate_conflicts_reuses_manifest_row_validation(tmp_path):
 
 
 def test_validate_conflicts_cli_is_silent_for_a_complete_required_overlap(tmp_path):
-    context = _conflict_context(tmp_path)
+    context = _conflict_context(tmp_path, extra_paths=("agent/codex_runtime.py",))
     inventory, manifest, ledger = _write_conflict_inputs(
         tmp_path,
         inventory_rows=[

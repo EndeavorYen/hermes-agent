@@ -611,7 +611,7 @@ def validate_conflicts(
     base_sha: str | None = None,
     target_sha: str | None = None,
 ) -> ValidationResult:
-    """Fail closed unless ledger rows exactly cover real non-deleted overlaps."""
+    """Fail closed unless the ledger exactly covers required live-contract paths."""
     inventory_rows, inventory_result = _load_inventory(inventory_path)
     if inventory_rows is None:
         return inventory_result
@@ -664,24 +664,27 @@ def validate_conflicts(
         return ValidationResult(errors)
     errors.extend(manifest_result.errors)
 
-    actual_paths = _actual_overlap_paths(inventory_rows)
-    actual_path_set = set(actual_paths)
-    for path in actual_paths:
+    actual_path_set = set(_actual_overlap_paths(inventory_rows))
+    manifest_overlap_paths = actual_path_set.intersection(claims)
+    required_audit_paths = {
+        path
+        for path in TASK5_REQUIRED_CONFLICT_PATHS
+        if _git_has_blob(repo, f"{target_sha}:{path}")
+    }
+    for path in sorted(manifest_overlap_paths):
         claim_count = claims.get(path, 0)
-        if claim_count == 0:
-            errors.append(f"conflicts: overlap path missing from manifest {path!r}")
-        elif claim_count > 1:
+        if claim_count > 1:
             errors.append(f"conflicts: overlap path claimed more than once in manifest {path!r}")
         if ledger_paths.get(path, 0) == 0:
-            errors.append(f"conflicts: overlap path missing from ledger {path!r}")
+            errors.append(f"conflicts: manifest overlap path missing from ledger {path!r}")
 
-    repository = repo
-    for path in sorted(set(ledger_paths) - actual_path_set):
-        if path not in TASK5_REQUIRED_CONFLICT_PATHS or not (
-            _git_has_path(repository, f"{base_sha}:{path}")
-            and _git_has_path(repository, f"{target_sha}:{path}")
-        ):
-            errors.append(f"conflicts: unexpected ledger path {path!r}")
+    for path in sorted(required_audit_paths - manifest_overlap_paths):
+        if ledger_paths.get(path, 0) == 0:
+            errors.append(f"conflicts: required audit path missing from ledger {path!r}")
+
+    required_paths = manifest_overlap_paths | required_audit_paths
+    for path in sorted(set(ledger_paths) - required_paths):
+        errors.append(f"conflicts: unexpected ledger path {path!r}")
     return ValidationResult(errors)
 
 
@@ -739,6 +742,10 @@ def validate_manifest(
         )
         if not row.contract_id:
             errors.append("manifest: empty contract_id")
+        elif row.contract_id == "remaining-local-delta":
+            errors.append(
+                "manifest: synthetic catch-all contract_id 'remaining-local-delta' is not allowed"
+            )
         elif row.contract_id in seen:
             errors.append(f"{row.contract_id}: duplicate contract_id")
         seen.add(row.contract_id)
@@ -758,9 +765,7 @@ def validate_manifest(
     if local_paths is not None:
         for local_path in sorted(local_paths):
             claims = claimed_paths.get(local_path, 0)
-            if claims == 0:
-                errors.append(f"manifest: local inventory path unclassified {local_path!r}")
-            elif claims > 1:
+            if claims > 1:
                 errors.append(
                     f"manifest: local inventory path classified more than once {local_path!r}"
                 )
