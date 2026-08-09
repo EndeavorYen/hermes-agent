@@ -1,11 +1,14 @@
 import json
 import subprocess
+import sys
+from pathlib import Path
 
 from scripts.hermes_upgrade_inventory import (
     ManifestRow,
     InventoryRow,
     collect_inventory,
     inventory_json,
+    validate_conflicts,
     validate_manifest,
     validate_row,
 )
@@ -402,3 +405,111 @@ def test_inventory_uses_merge_base_sorts_paths_and_has_stable_json():
     ]
     assert inventory_json(rows) == inventory_json(rows)
     assert json.loads(inventory_json(rows))[0]["path"] == "a.py"
+
+
+def _write_conflict_inputs(tmp_path, *, inventory_rows, manifest_paths, ledger_rows):
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(inventory_rows))
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        f"| contract | discard | search | {'; '.join(manifest_paths)} | | | versionable | | | | | | | |\n"
+    )
+    ledger = tmp_path / "ledger.md"
+    ledger.write_text(
+        "| path | upstream_base | local_contract | decision | target_path | focused_tests | exit_condition |\n"
+        "|---|---|---|---|---|---|---|\n"
+        + "".join(
+            f"| {path} | v2026.8.3 | contract | {decision} | {target} | focused | exit |\n"
+            for path, decision, target in ledger_rows
+        )
+    )
+    return inventory, manifest, ledger
+
+
+def test_validate_conflicts_requires_every_non_deleted_overlap_once_and_manifest_claim(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/kept.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
+            {"path": "agent/deleted.py", "side": "local", "status": "D", "overlap": True},
+            {"path": "agent/deleted.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_paths=["agent/kept.py"],
+        ledger_rows=[("agent/kept.py", "port-as-config/plugin/skill", "agent/kept.py")],
+    )
+
+    assert validate_conflicts(inventory, manifest, ledger).errors == []
+
+
+def test_validate_conflicts_rejects_duplicate_missing_unclaimed_and_unsupported_rows(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/a.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/a.py", "side": "upstream", "status": "M", "overlap": True},
+            {"path": "agent/b.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/b.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_paths=["agent/a.py"],
+        ledger_rows=[
+            ("agent/a.py", "not-a-decision", "agent/a.py"),
+            ("agent/a.py", "discard", "agent/a.py"),
+        ],
+    )
+
+    assert validate_conflicts(inventory, manifest, ledger).errors == [
+        "conflicts: duplicate ledger path 'agent/a.py'",
+        "conflicts: unsupported decision for 'agent/a.py': 'not-a-decision'",
+        "conflicts: overlap path missing from manifest 'agent/b.py'",
+        "conflicts: overlap path missing from ledger 'agent/b.py'",
+    ]
+
+
+def test_validate_conflicts_rejects_a_malformed_ledger_row(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_paths=[],
+        ledger_rows=[("agent/untracked.py", "discard", "agent/untracked.py")],
+    )
+    ledger.write_text(ledger.read_text() + "| agent/malformed.py | v2026.8.3 |\n")
+
+    assert validate_conflicts(inventory, manifest, ledger).errors == ["ledger: malformed row"]
+
+
+def test_validate_conflicts_cli_is_silent_for_a_complete_required_overlap(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/codex_runtime.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/codex_runtime.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_paths=["agent/codex_runtime.py"],
+        ledger_rows=[
+            ("agent/codex_runtime.py", "port-as-config/plugin/skill", "agent/codex_runtime.py")
+        ],
+    )
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/hermes_upgrade_inventory.py",
+            "validate-conflicts",
+            "--inventory",
+            str(inventory),
+            "--manifest",
+            str(manifest),
+            "--ledger",
+            str(ledger),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == ""
+    assert completed.stderr == ""

@@ -33,6 +33,38 @@ MANIFEST_COLUMNS = (
     "upstream_tests",
     "runtime_wiring_paths",
 )
+CONFLICT_LEDGER_COLUMNS = (
+    "path",
+    "upstream_base",
+    "local_contract",
+    "decision",
+    "target_path",
+    "focused_tests",
+    "exit_condition",
+)
+TASK5_REQUIRED_CONFLICT_PATHS = {
+    ".github/workflows/ci.yml",
+    "agent/codex_runtime.py",
+    "agent/codex_responses_adapter.py",
+    "agent/memory_manager.py",
+    "agent/memory_provider.py",
+    "agent/turn_finalizer.py",
+    "agent/transports/codex_app_server.py",
+    "agent/transports/codex_app_server_session.py",
+    "cron/scheduler.py",
+    "gateway/delivery.py",
+    "gateway/delivery_ledger.py",
+    "gateway/readiness.py",
+    "gateway/run.py",
+    "hermes_cli/config.py",
+    "hermes_cli/config_migrations.py",
+    "hermes_cli/service_manager.py",
+    "plugins/platforms/slack/adapter.py",
+    "scripts/run_tests.sh",
+    "tools/image_generation_tool.py",
+    "tools/send_message_tool.py",
+    "tools/video_generation_tool.py",
+}
 MEDIA_EXTENSIONS = {
     ".avi",
     ".gif",
@@ -379,6 +411,122 @@ def _load_inventory(path: Path) -> tuple[list[InventoryRow] | None, ValidationRe
     return rows, ValidationResult([])
 
 
+def _load_conflict_ledger(path: Path) -> tuple[list[dict[str, str]] | None, ValidationResult]:
+    try:
+        lines = [
+            line for line in path.read_text(encoding="utf-8").splitlines() if line.strip().startswith("|")
+        ]
+    except OSError:
+        return None, ValidationResult(["ledger: evidence does not exist"])
+    if len(lines) < 2:
+        return None, ValidationResult(["ledger: no conflict rows"])
+    headers = _split_cells(lines[0])
+    missing = [column for column in CONFLICT_LEDGER_COLUMNS if column not in headers]
+    if missing:
+        return None, ValidationResult([f"ledger: missing columns: {', '.join(missing)}"])
+    if not _is_separator(_split_cells(lines[1])):
+        return None, ValidationResult(["ledger: malformed table"])
+    rows: list[dict[str, str]] = []
+    for line in lines[2:]:
+        cells = _split_cells(line)
+        if _is_separator(cells):
+            continue
+        if len(cells) != len(headers):
+            return None, ValidationResult(["ledger: malformed row"])
+        rows.append(dict(zip(headers, cells, strict=True)))
+    if not rows:
+        return None, ValidationResult(["ledger: no conflict rows"])
+    return rows, ValidationResult([])
+
+
+def _manifest_conflict_claims(path: Path) -> tuple[dict[str, int] | None, ValidationResult]:
+    try:
+        headers, rows = parse_markdown_table(path)
+    except OSError:
+        return None, ValidationResult(["manifest: evidence does not exist"])
+    missing = [column for column in MANIFEST_COLUMNS if column not in headers]
+    if missing:
+        return None, ValidationResult([f"manifest: missing columns: {', '.join(missing)}"])
+    if not rows:
+        return None, ValidationResult(["manifest: no contract rows"])
+    claims: dict[str, int] = {}
+    for row in rows:
+        for retained_path in _split_values(row["retained_paths"]):
+            claims[retained_path] = claims.get(retained_path, 0) + 1
+    return claims, ValidationResult([])
+
+
+def _actual_overlap_paths(rows: Sequence[InventoryRow]) -> list[str]:
+    sides: dict[str, set[str]] = {}
+    for row in rows:
+        if row.status != "D":
+            sides.setdefault(row.path, set()).add(row.side)
+    return sorted(path for path, path_sides in sides.items() if path_sides == {"local", "upstream"})
+
+
+def validate_conflicts(
+    inventory_path: Path,
+    manifest_path: Path,
+    ledger_path: Path,
+    *,
+    repo: Path | None = None,
+    base_ref: str = "v2026.8.3",
+    target_ref: str = "HEAD",
+) -> ValidationResult:
+    """Fail closed unless ledger rows exactly cover real non-deleted overlaps."""
+    inventory_rows, inventory_result = _load_inventory(inventory_path)
+    if inventory_rows is None:
+        return inventory_result
+    ledger_rows, ledger_result = _load_conflict_ledger(ledger_path)
+    if ledger_rows is None:
+        return ledger_result
+
+    errors: list[str] = []
+    ledger_paths: dict[str, int] = {}
+    for row in ledger_rows:
+        path = row["path"]
+        if not path:
+            continue
+        ledger_paths[path] = ledger_paths.get(path, 0) + 1
+        if ledger_paths[path] == 2:
+            errors.append(f"conflicts: duplicate ledger path {path!r}")
+    for row in ledger_rows:
+        path = row["path"]
+        if not path:
+            errors.append("conflicts: blank path")
+            continue
+        for column in CONFLICT_LEDGER_COLUMNS[1:]:
+            if not row[column]:
+                errors.append(f"conflicts: blank {column} for {path!r}")
+        if row["decision"] and row["decision"] not in CLASSIFICATIONS:
+            errors.append(f"conflicts: unsupported decision for {path!r}: {row['decision']!r}")
+
+    claims, manifest_result = _manifest_conflict_claims(manifest_path)
+    if claims is None:
+        errors.extend(manifest_result.errors)
+        return ValidationResult(errors)
+
+    actual_paths = _actual_overlap_paths(inventory_rows)
+    actual_path_set = set(actual_paths)
+    for path in actual_paths:
+        claim_count = claims.get(path, 0)
+        if claim_count == 0:
+            errors.append(f"conflicts: overlap path missing from manifest {path!r}")
+        elif claim_count > 1:
+            errors.append(f"conflicts: overlap path claimed more than once in manifest {path!r}")
+        if ledger_paths.get(path, 0) == 0:
+            errors.append(f"conflicts: overlap path missing from ledger {path!r}")
+
+    repository = repo or Path.cwd()
+    for path in sorted(set(ledger_paths) - actual_path_set):
+        if path not in TASK5_REQUIRED_CONFLICT_PATHS or not (
+            _git_has_path(repository, f"{base_ref}:{path}")
+            and _git_has_path(repository, f"{target_ref}:{path}")
+        ):
+            errors.append(f"conflicts: unexpected ledger path {path!r}")
+    return ValidationResult(errors)
+
+
 def validate_manifest(
     path: Path,
     repo_root: Path | None = None,
@@ -509,19 +657,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest.add_argument("--evidence-root", type=Path, required=True)
     manifest.add_argument("--base-sha", required=True)
     manifest.add_argument("--target-sha", required=True)
+    conflicts = subcommands.add_parser("validate-conflicts")
+    conflicts.add_argument("--inventory", type=Path, required=True)
+    conflicts.add_argument("--manifest", type=Path, required=True)
+    conflicts.add_argument("--ledger", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "inventory":
         print(inventory_json(collect_inventory(local_ref=args.local_ref, upstream_ref=args.upstream_ref)))
         return 0
-    result = validate_manifest(
-        args.path,
-        repo_root=args.repo,
-        inventory_path=args.inventory,
-        repo=args.repo,
-        evidence_root=args.evidence_root,
-        base_sha=args.base_sha,
-        target_sha=args.target_sha,
-    )
+    if args.command == "validate-manifest":
+        result = validate_manifest(
+            args.path,
+            repo_root=args.repo,
+            inventory_path=args.inventory,
+            repo=args.repo,
+            evidence_root=args.evidence_root,
+            base_sha=args.base_sha,
+            target_sha=args.target_sha,
+        )
+    else:
+        result = validate_conflicts(args.inventory, args.manifest, args.ledger)
     for error in result.errors:
         print(error)
     return int(bool(result.errors))
