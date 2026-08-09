@@ -23,6 +23,19 @@ An earlier run whose local test environment was replaced during execution and
 then fell back to a sibling interpreter is invalid and explicitly excluded
 from this baseline.
 
+## Evidence binding
+
+Evidence bundle identifier: `pristine-v2026.8.3-macos26.5.2-valid-r1`.
+The following SHA-256 values identify the private, provenance-valid evidence
+without publishing paths or raw output:
+
+- Parsed valid-run result JSON:
+  `61ed0dc1a6bd66ea86c730fff350e2d2e74e868b4d84177f7436960d82ca9ca0`
+- Independent rerun outcome table:
+  `505583c54ed13282e969eb4246bca9f3e99062fd263816c48f1698fbfb24bf86`
+- Canonical valid-run summary log:
+  `68b7e7ee5b99e38a486db9428543139be4ad7b901aa05f3a3ccf855b5234290a`
+
 ## Totals
 
 The provenance-valid full run exited 1 after 653 seconds: 2,599 test files,
@@ -115,3 +128,21 @@ only a listed reproducible node ID with the same normalized fingerprint and
 classification. Any new node ID, changed fingerprint, lost interpreter
 provenance, or non-reproducible failure is a regression or an investigation
 blocker, not a baseline exception.
+
+## Per-test-file final outcome summary
+
+The parsed result records node IDs, so file outcome is aggregated by taking
+each rerun node's portion before its first `::`. A file is a reproducible
+failure when at least one of its nodes reran non-zero; all remaining canonical
+runner files are final passes. The two nodes that reran zero are the two
+excluded flaky files, and remain in the final-pass file count rather than the
+failure count.
+
+- Final pass, including the 2 excluded flaky files: **2,572 test files**.
+  This is final file status only, not a count of passing test cases.
+- Reproducible failure: **27 test files** with **68 failed nodes**.
+- Total: **2,599 test files** (`2,572 + 27`).
+
+The runner's 25,189 passed and 68 failed test-case totals are reported
+separately above; passed cases inside the 27 failed files remain included in
+the 25,189, so test-case totals must not be added to file-outcome counts.
