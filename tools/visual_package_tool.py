@@ -28,14 +28,15 @@ def _handle_visual_package_generate(args: dict[str, Any], **_kw: Any) -> str:
     if not isinstance(image_tool, str) or not isinstance(video_tool, str):
         return json.dumps({"status": "unavailable", "reason": "registered image and video tools required"})
     try:
-        candidate_count = max(1, min(int(args.get("candidate_count", 1)), 8))
+        candidate_count = max(1, min(int(args.get("candidate_count", 3)), 8))
     except (TypeError, ValueError):
-        candidate_count = 1
+        candidate_count = 3
     stamp = str(args.get("run_stamp") or "")
     candidates = [_payload(registry.dispatch(image_tool, {"prompt": args.get("prompt", ""), "run_stamp": stamp})) for _ in range(candidate_count)]
     current = [candidate for candidate in candidates if not stamp or candidate.get("run_stamp") in (None, stamp)]
-    rejected = [candidate for candidate in candidates if candidate not in current]
-    delivery = build_visual_package(current, provider_health={"available": True, "tool": image_tool}, aesthetic_review={"score": max((candidate.get("score", 0) for candidate in current), default=0)}, include_video=False)
+    healthy = [candidate for candidate in current if candidate.get("provider_health", {}).get("available", True) is not False]
+    rejected = [candidate for candidate in candidates if candidate not in healthy]
+    delivery = build_visual_package(healthy, provider_health=dict(healthy[0].get("provider_health", {"available": True, "tool": image_tool})) if healthy else {"available": False, "tool": image_tool}, aesthetic_review={"score": max((candidate.get("score", 0) for candidate in healthy), default=0)}, include_video=False)
     if delivery["status"] != "selected":
         return json.dumps({**delivery, "rejected_candidates": rejected})
     selected = delivery["selected"]

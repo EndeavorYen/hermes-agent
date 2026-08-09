@@ -23,6 +23,7 @@ import random
 import re
 import ssl
 import time
+from collections.abc import Mapping
 from typing import Any, Dict, List, Optional
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
@@ -7120,6 +7121,23 @@ def run_conversation(
                     )
                     final_response = None
                     continue
+
+                # A Task 7 external redirect is a normal bounded continuation,
+                # not finalizer-only metadata. Queue it through the same
+                # role-safe active-turn redirect seam used by live corrections;
+                # the next outer iteration drains it, appends its checkpoint,
+                # and reissues the request without recursive dispatch.
+                if isinstance(_ctx.turn_control, Mapping):
+                    from agent.turn_control import schedule_external_correction
+
+                    _external_correction = schedule_external_correction(_ctx.turn_control)
+                    if _external_correction and _external_correction.get("status") == "redirect":
+                        _apply_active_turn_redirect(
+                            agent, messages, str(_external_correction["correction_input"])
+                        )
+                        agent._persist_session(messages, conversation_history)
+                        final_response = None
+                        continue
 
                 messages.append(final_msg)
                 

@@ -6,8 +6,8 @@ This module intentionally neither imports nor interprets any controller runtime.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, MutableMapping
+from typing import Any, cast
 
 
 _ACTIONS = frozenset({"approve", "redirect", "stop", "unavailable"})
@@ -68,4 +68,34 @@ def apply_external_action(envelope: Mapping[str, Any] | None) -> dict[str, Any] 
     return {"status": requested_action, "completed": True, "action": requested_action}
 
 
-__all__ = ["apply_external_action", "resolve_external_action", "resolve_turn_origin"]
+def schedule_external_correction(envelope: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Consume one redirect budget unit and return the next lifecycle input.
+
+    A mutable Task 7 envelope is the durable hand-off state for the current
+    conversation.  Updating it here makes repeated redirects bounded across
+    real continuation cycles rather than merely annotating the final result.
+    """
+    effect = apply_external_action(envelope)
+    if effect is None or effect["status"] != "redirect":
+        return effect
+    remaining = int(effect["correction_remaining"])
+    if isinstance(envelope, MutableMapping):
+        mutable_envelope = cast(MutableMapping[str, Any], envelope)
+        correction = mutable_envelope.get("bounded_correction")
+        if isinstance(correction, MutableMapping):
+            correction["remaining"] = remaining
+        else:
+            mutable_envelope["bounded_correction"] = {"remaining": remaining}
+    action = resolve_external_action(envelope)
+    review = action.get("review") if action else None
+    goal = action.get("goal") if action else None
+    if isinstance(review, str) and review.strip():
+        correction_input = review.strip()
+    elif isinstance(goal, str) and goal.strip():
+        correction_input = goal.strip()
+    else:
+        correction_input = "Apply the external review and continue with a corrected response."
+    return {**effect, "correction_input": correction_input}
+
+
+__all__ = ["apply_external_action", "resolve_external_action", "resolve_turn_origin", "schedule_external_correction"]

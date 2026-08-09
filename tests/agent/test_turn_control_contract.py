@@ -269,6 +269,34 @@ def test_external_action_contract_fails_closed_for_unknown_action() -> None:
     assert resolve_external_action({"action": "execute"}) is None
 
 
+def test_redirect_schedules_two_role_safe_bounded_correction_cycles() -> None:
+    from agent.conversation_loop import _apply_active_turn_redirect
+    from agent.turn_control import schedule_external_correction
+
+    agent = SimpleNamespace(
+        _current_streamed_assistant_text="", _stream_needs_break=False,
+        _strip_think_blocks=lambda text: text,
+    )
+    envelope = {
+        "action": "redirect", "goal": "repair selected output",
+        "bounded_correction": {"remaining": 2},
+    }
+    messages = [{"role": "user", "content": "original"}]
+
+    first = schedule_external_correction(envelope)
+    _apply_active_turn_redirect(agent, messages, first["correction_input"])
+    second = schedule_external_correction(envelope)
+    _apply_active_turn_redirect(agent, messages, second["correction_input"])
+    exhausted = schedule_external_correction(envelope)
+
+    assert first["correction_remaining"] == 1
+    assert second["correction_remaining"] == 0
+    assert envelope["bounded_correction"]["remaining"] == 0
+    assert exhausted["status"] == "budget_exhausted"
+    assert exhausted["correction_consumed"] is False
+    assert [message["role"] for message in messages] == ["user", "assistant", "user", "assistant", "user"]
+
+
 def test_finalizer_consumes_redirect_budget_and_reports_action_metadata(monkeypatch):
     monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lambda *_args, **_kwargs: [])
     result = finalize_turn(

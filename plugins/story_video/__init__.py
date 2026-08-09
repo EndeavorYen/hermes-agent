@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import json
 from typing import Any
 from tools.registry import registry
 
@@ -29,16 +30,30 @@ def story_video_control(args: dict[str, Any], **_kw: Any) -> dict[str, Any]:
             "release_evidence": {"selected_current": False, "delivery": []},
         }
     visual_tool = args.get("visual_tool")
+    visual_results: dict[str, dict[str, Any]] = {}
     if isinstance(visual_tool, str):
         for shot in shots:
-            registry.dispatch(visual_tool, {"shot_id": shot["shot_id"], "selected_source": shot["selected_source"]})
-    selected = [{"shot_id": shot["shot_id"], "source": shot["selected_source"], "selected_current": True} for shot in shots]
+            raw = registry.dispatch(visual_tool, {"shot_id": shot["shot_id"], "selected_source": shot["selected_source"]})
+            result = json.loads(raw) if isinstance(raw, str) else raw
+            visual_results[shot["shot_id"]] = dict(result) if isinstance(result, Mapping) else {}
+    selected = [
+        {
+            "shot_id": shot["shot_id"],
+            "source": visual_results.get(shot["shot_id"], {}).get("artifact", shot["selected_source"]),
+            "run_stamp": visual_results.get(shot["shot_id"], {}).get("run_stamp"),
+            "width": visual_results.get(shot["shot_id"], {}).get("width"),
+            "height": visual_results.get(shot["shot_id"], {}).get("height"),
+            "selected_current": True,
+        }
+        for shot in shots
+    ]
     shot_duration = sum(float(shot.get("duration", 0)) for shot in shots)
     speech_duration = float(args.get("speech_duration", shot_duration))
     aligned = abs(shot_duration - speech_duration) <= 0.5
     threshold = float(args.get("quality_threshold", 0.8))
     editorial_pass = float(args.get("editorial_score", 1)) >= threshold
-    visual_pass = float(args.get("visual_score", 1)) >= threshold
+    visual_scores = [float(result.get("score", args.get("visual_score", 1))) for result in visual_results.values()]
+    visual_pass = (min(visual_scores) if visual_scores else float(args.get("visual_score", 1))) >= threshold
     if not editorial_pass:
         repairs = [{"shot_id": shot["shot_id"], "reason": "editorial_qc"} for shot in shots]
     elif not visual_pass:
