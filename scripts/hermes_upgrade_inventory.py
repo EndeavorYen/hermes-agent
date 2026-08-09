@@ -146,13 +146,17 @@ def _is_repo_reference(repo: Path, value: str) -> bool:
 
 
 def _git_has_ref(repo: Path, reference: str) -> bool:
+    return _git_resolve_ref(repo, reference) is not None
+
+
+def _git_resolve_ref(repo: Path, reference: str) -> str | None:
     completed = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", f"{reference}^{{commit}}"],
         capture_output=True,
         text=True,
         check=False,
     )
-    return completed.returncode == 0
+    return completed.stdout.strip() if completed.returncode == 0 else None
 
 
 def _validate_repo_references(
@@ -210,17 +214,32 @@ def _validate_core_evidence(
             f"{row.contract_id}: malformed upstream-equivalent search evidence {row.upstream_equivalent_search!r}"
         )
     else:
-        for searched_ref in upstream["searched_refs"]:
-            if not isinstance(searched_ref, str) or not _git_has_ref(repo, searched_ref):
+        searched_refs = upstream["searched_refs"]
+        searched_refs_valid = True
+        for searched_ref in searched_refs:
+            resolved_ref = _git_resolve_ref(repo, searched_ref) if isinstance(searched_ref, str) else None
+            if resolved_ref is None:
                 errors.append(
                     f"{row.contract_id}: upstream search evidence has invalid searched ref {searched_ref!r}"
                 )
+                searched_refs_valid = False
+                break
+            if resolved_ref != target_sha:
+                errors.append(
+                    f"{row.contract_id}: upstream search evidence ref {searched_ref!r} does not resolve target_sha"
+                )
+                searched_refs_valid = False
                 break
         result_paths: list[str] = []
-        for result in upstream["results"]:
+        for result in upstream["results"] if searched_refs_valid else []:
             if not isinstance(result, dict) or not isinstance(result.get("ref"), str) or not isinstance(result.get("path"), str):
                 errors.append(
                     f"{row.contract_id}: malformed upstream-equivalent search evidence {row.upstream_equivalent_search!r}"
+                )
+                break
+            if result["ref"] not in searched_refs:
+                errors.append(
+                    f"{row.contract_id}: upstream search result ref {result['ref']!r} is not in searched_refs"
                 )
                 break
             if not _is_repo_reference(repo, f"{result['ref']}:{result['path']}"):

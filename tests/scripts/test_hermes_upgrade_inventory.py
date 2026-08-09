@@ -312,6 +312,68 @@ def test_core_port_rejects_evidence_result_for_another_path(tmp_path):
     ).errors == ["core: upstream search result path does not match retained paths"]
 
 
+def test_core_port_rejects_valid_result_ref_not_in_target_search_set(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path)
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-b", "local-result"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (repo / "agent" / "target.py").write_text("# local result\n")
+    subprocess.run(["git", "-C", str(repo), "add", "agent/target.py"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "local result"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir()
+    (evidence_root / "upstream.json").write_text(
+        json.dumps(
+            {
+                "kind": "upstream-equivalent-search",
+                "base_sha": sha,
+                "target_sha": sha,
+                "query": "turn control",
+                "searched_refs": [sha],
+                "results": [{"ref": "local-result", "path": "agent/target.py"}],
+            }
+        )
+    )
+    (evidence_root / "pristine.json").write_text(
+        json.dumps(
+            {
+                "kind": "pristine-failure",
+                "base_sha": sha,
+                "target_sha": sha,
+                "test_path": "tests/pristine_test.py",
+                "nodeid": "tests/pristine_test.py::test_contract",
+                "fingerprint": "sha256:abc",
+                "outcome": "failed",
+            }
+        )
+    )
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        "| core | port-core-required | local-result:agent/source.py->local-result:agent/target.py | agent/target.py | tests/target_test.py | runtime/wiring.py | versionable | remove | evidence://upstream.json | evidence://pristine.json | | | | |\n"
+    )
+
+    assert validate_manifest(
+        manifest,
+        repo_root=repo,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=sha,
+        target_sha=sha,
+    ).errors == [
+        "core: upstream search result ref 'local-result' is not in searched_refs"
+    ]
+
+
 def test_inventory_uses_merge_base_sorts_paths_and_has_stable_json():
     commands = []
 
