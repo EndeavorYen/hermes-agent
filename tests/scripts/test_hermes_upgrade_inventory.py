@@ -683,6 +683,35 @@ def _write_conflict_inputs(tmp_path, *, inventory_rows, manifest_paths, ledger_r
     return inventory, manifest, ledger
 
 
+def _conflict_context(tmp_path):
+    repo, sha = _repo_with_evidence(
+        tmp_path,
+        extra_paths=(
+            "agent/a.py",
+            "agent/b.py",
+            "agent/codex_runtime.py",
+            "agent/kept.py",
+            "agent/untracked.py",
+        ),
+    )
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir()
+    return {
+        "repo": repo,
+        "evidence_root": evidence_root,
+        "base_sha": sha,
+        "target_sha": sha,
+    }
+
+
+def _write_upstream_equivalent_conflict_manifest(path, retained_path):
+    path.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        f"| equivalent | upstream-equivalent | HEAD:agent/source.py->HEAD:agent/target.py | {retained_path} | tests/target_test.py | runtime/wiring.py | versionable | upstream owns the behavior | | | HEAD:agent/target.py | HEAD:docs/target.md | HEAD:tests/target_test.py | HEAD:runtime/wiring.py |\n"
+    )
+
+
 def test_validate_conflicts_requires_every_non_deleted_overlap_once_and_manifest_claim(tmp_path):
     inventory, manifest, ledger = _write_conflict_inputs(
         tmp_path,
@@ -696,7 +725,55 @@ def test_validate_conflicts_requires_every_non_deleted_overlap_once_and_manifest
         ledger_rows=[("agent/kept.py", "port-as-config/plugin/skill", "agent/kept.py")],
     )
 
-    assert validate_conflicts(inventory, manifest, ledger).errors == []
+    assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == []
+
+
+def test_validate_conflicts_requires_complete_manifest_validation_context(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_paths=[],
+        ledger_rows=[("agent/untracked.py", "discard", "agent/untracked.py")],
+    )
+
+    assert validate_conflicts(inventory, manifest, ledger).errors == [
+        "conflicts: missing repo context",
+        "conflicts: missing evidence_root context",
+        "conflicts: missing base_sha context",
+        "conflicts: missing target_sha context",
+    ]
+
+
+def test_validate_conflicts_uses_context_shas_for_required_non_overlap_audit_paths(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path, extra_paths=("agent/memory_provider.py",))
+    (repo / "agent" / "memory_provider.py").unlink()
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "remove audit path"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir()
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_paths=[],
+        ledger_rows=[
+            ("agent/memory_provider.py", "upstream-equivalent", "agent/memory_provider.py")
+        ],
+    )
+
+    assert validate_conflicts(
+        inventory,
+        manifest,
+        ledger,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=sha,
+        target_sha=sha,
+    ).errors == []
 
 
 def test_validate_conflicts_rejects_duplicate_missing_unclaimed_and_unsupported_rows(tmp_path):
@@ -715,9 +792,10 @@ def test_validate_conflicts_rejects_duplicate_missing_unclaimed_and_unsupported_
         ],
     )
 
-    assert validate_conflicts(inventory, manifest, ledger).errors == [
+    assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == [
         "conflicts: duplicate ledger path 'agent/a.py'",
         "conflicts: unsupported decision for 'agent/a.py': 'not-a-decision'",
+        "manifest: local inventory path unclassified 'agent/b.py'",
         "conflicts: overlap path missing from manifest 'agent/b.py'",
         "conflicts: overlap path missing from ledger 'agent/b.py'",
     ]
@@ -732,7 +810,9 @@ def test_validate_conflicts_rejects_a_malformed_ledger_row(tmp_path):
     )
     ledger.write_text(ledger.read_text() + "| agent/malformed.py | v2026.8.3 |\n")
 
-    assert validate_conflicts(inventory, manifest, ledger).errors == ["ledger: malformed row"]
+    assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == [
+        "ledger: malformed row"
+    ]
 
 
 def test_validate_conflicts_rejects_duplicate_ledger_headers(tmp_path):
@@ -748,12 +828,13 @@ def test_validate_conflicts_rejects_duplicate_ledger_headers(tmp_path):
         )
     )
 
-    assert validate_conflicts(inventory, manifest, ledger).errors == [
+    assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == [
         "ledger: duplicate column header 'path'"
     ]
 
 
 def test_validate_conflicts_cli_rejects_malformed_and_duplicate_manifest_rows(tmp_path):
+    context = _conflict_context(tmp_path)
     inventory, manifest, ledger = _write_conflict_inputs(
         tmp_path,
         inventory_rows=[
@@ -773,6 +854,14 @@ def test_validate_conflicts_cli_rejects_malformed_and_duplicate_manifest_rows(tm
         str(manifest),
         "--ledger",
         str(ledger),
+        "--repo",
+        str(context["repo"]),
+        "--evidence-root",
+        str(context["evidence_root"]),
+        "--base-sha",
+        context["base_sha"],
+        "--target-sha",
+        context["target_sha"],
     ]
 
     manifest.write_text(manifest.read_text() + "| malformed | discard |\n")
@@ -789,7 +878,11 @@ def test_validate_conflicts_cli_rejects_malformed_and_duplicate_manifest_rows(tm
     )
     duplicate = subprocess.run(command, capture_output=True, text=True, check=False)
     assert duplicate.returncode == 1
-    assert duplicate.stdout == "contract: duplicate contract_id\n"
+    assert duplicate.stdout == (
+        "contract: duplicate contract_id\n"
+        "manifest: local inventory path classified more than once 'agent/kept.py'\n"
+        "conflicts: overlap path claimed more than once in manifest 'agent/kept.py'\n"
+    )
     assert duplicate.stderr == ""
 
 
@@ -802,12 +895,14 @@ def test_validate_conflicts_reuses_manifest_row_validation(tmp_path):
     )
     manifest.write_text(manifest.read_text().replace("| contract | discard |", "| contract | unknown |"))
 
-    assert validate_conflicts(inventory, manifest, ledger).errors == [
-        "contract: unsupported classification 'unknown'"
+    assert validate_conflicts(inventory, manifest, ledger, **_conflict_context(tmp_path)).errors == [
+        "contract: unsupported classification 'unknown'",
+        "conflicts: unexpected ledger path 'agent/untracked.py'",
     ]
 
 
 def test_validate_conflicts_cli_is_silent_for_a_complete_required_overlap(tmp_path):
+    context = _conflict_context(tmp_path)
     inventory, manifest, ledger = _write_conflict_inputs(
         tmp_path,
         inventory_rows=[
@@ -831,6 +926,14 @@ def test_validate_conflicts_cli_is_silent_for_a_complete_required_overlap(tmp_pa
             str(manifest),
             "--ledger",
             str(ledger),
+            "--repo",
+            str(context["repo"]),
+            "--evidence-root",
+            str(context["evidence_root"]),
+            "--base-sha",
+            context["base_sha"],
+            "--target-sha",
+            context["target_sha"],
         ],
         capture_output=True,
         text=True,
@@ -840,3 +943,94 @@ def test_validate_conflicts_cli_is_silent_for_a_complete_required_overlap(tmp_pa
     assert completed.returncode == 0
     assert completed.stdout == ""
     assert completed.stderr == ""
+
+
+def test_validate_conflicts_uses_complete_context_for_target_tracked_private_upstream_equivalent(
+    tmp_path,
+):
+    repo, sha = _repo_with_evidence(tmp_path, extra_paths=(".env.example",))
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir()
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": ".env.example", "side": "local", "status": "M", "overlap": True},
+            {"path": ".env.example", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_paths=[],
+        ledger_rows=[(".env.example", "upstream-equivalent", ".env.example")],
+    )
+    _write_upstream_equivalent_conflict_manifest(manifest, ".env.example")
+
+    context = {
+        "repo": repo,
+        "evidence_root": evidence_root,
+        "base_sha": sha,
+        "target_sha": sha,
+    }
+    assert validate_manifest(
+        manifest,
+        repo_root=repo,
+        inventory_path=inventory,
+        **context,
+    ).errors == []
+    assert validate_conflicts(inventory, manifest, ledger, **context).errors == []
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/hermes_upgrade_inventory.py",
+            "validate-conflicts",
+            "--inventory",
+            str(inventory),
+            "--manifest",
+            str(manifest),
+            "--ledger",
+            str(ledger),
+            "--repo",
+            str(repo),
+            "--evidence-root",
+            str(evidence_root),
+            "--base-sha",
+            sha,
+            "--target-sha",
+            sha,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == ""
+    assert completed.stderr == ""
+
+
+def test_validate_conflicts_rejects_private_upstream_equivalent_not_tracked_at_target(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path)
+    forged = repo / ".envrc"
+    forged.write_text("not committed\n")
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir()
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": ".envrc", "side": "local", "status": "M", "overlap": True},
+            {"path": ".envrc", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_paths=[],
+        ledger_rows=[(".envrc", "upstream-equivalent", ".envrc")],
+    )
+    _write_upstream_equivalent_conflict_manifest(manifest, ".envrc")
+
+    assert validate_conflicts(
+        inventory,
+        manifest,
+        ledger,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=sha,
+        target_sha=sha,
+    ).errors == [
+        "equivalent: upstream-equivalent private retained path is not tracked at target '.envrc'"
+    ]

@@ -541,7 +541,15 @@ def _load_conflict_ledger(path: Path) -> tuple[list[dict[str, str]] | None, Vali
     return rows, ValidationResult([])
 
 
-def _manifest_conflict_claims(path: Path) -> tuple[dict[str, int] | None, ValidationResult]:
+def _manifest_conflict_claims(
+    path: Path,
+    *,
+    inventory_path: Path,
+    repo: Path,
+    evidence_root: Path,
+    base_sha: str,
+    target_sha: str,
+) -> tuple[dict[str, int] | None, ValidationResult]:
     try:
         lines = [
             line for line in path.read_text(encoding="utf-8").splitlines() if line.strip().startswith("|")
@@ -569,14 +577,20 @@ def _manifest_conflict_claims(path: Path) -> tuple[dict[str, int] | None, Valida
         rows.append(dict(zip(headers, cells, strict=True)))
     if not rows:
         return None, ValidationResult(["manifest: no contract rows"])
-    manifest_result = validate_manifest(path, check_paths=False)
-    if manifest_result.errors:
-        return None, manifest_result
+    manifest_result = validate_manifest(
+        path,
+        repo_root=repo,
+        inventory_path=inventory_path,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=base_sha,
+        target_sha=target_sha,
+    )
     claims: dict[str, int] = {}
     for row in rows:
         for retained_path in _split_values(row["retained_paths"]):
             claims[retained_path] = claims.get(retained_path, 0) + 1
-    return claims, ValidationResult([])
+    return claims, manifest_result
 
 
 def _actual_overlap_paths(rows: Sequence[InventoryRow]) -> list[str]:
@@ -593,8 +607,9 @@ def validate_conflicts(
     ledger_path: Path,
     *,
     repo: Path | None = None,
-    base_ref: str = "v2026.8.3",
-    target_ref: str = "HEAD",
+    evidence_root: Path | None = None,
+    base_sha: str | None = None,
+    target_sha: str | None = None,
 ) -> ValidationResult:
     """Fail closed unless ledger rows exactly cover real non-deleted overlaps."""
     inventory_rows, inventory_result = _load_inventory(inventory_path)
@@ -603,6 +618,18 @@ def validate_conflicts(
     ledger_rows, ledger_result = _load_conflict_ledger(ledger_path)
     if ledger_rows is None:
         return ledger_result
+
+    context_errors = []
+    if repo is None:
+        context_errors.append("conflicts: missing repo context")
+    if evidence_root is None:
+        context_errors.append("conflicts: missing evidence_root context")
+    if base_sha is None:
+        context_errors.append("conflicts: missing base_sha context")
+    if target_sha is None:
+        context_errors.append("conflicts: missing target_sha context")
+    if context_errors:
+        return ValidationResult(context_errors)
 
     errors: list[str] = []
     ledger_paths: dict[str, int] = {}
@@ -624,10 +651,18 @@ def validate_conflicts(
         if row["decision"] and row["decision"] not in CLASSIFICATIONS:
             errors.append(f"conflicts: unsupported decision for {path!r}: {row['decision']!r}")
 
-    claims, manifest_result = _manifest_conflict_claims(manifest_path)
+    claims, manifest_result = _manifest_conflict_claims(
+        manifest_path,
+        inventory_path=inventory_path,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=base_sha,
+        target_sha=target_sha,
+    )
     if claims is None:
         errors.extend(manifest_result.errors)
         return ValidationResult(errors)
+    errors.extend(manifest_result.errors)
 
     actual_paths = _actual_overlap_paths(inventory_rows)
     actual_path_set = set(actual_paths)
@@ -640,11 +675,11 @@ def validate_conflicts(
         if ledger_paths.get(path, 0) == 0:
             errors.append(f"conflicts: overlap path missing from ledger {path!r}")
 
-    repository = repo or Path.cwd()
+    repository = repo
     for path in sorted(set(ledger_paths) - actual_path_set):
         if path not in TASK5_REQUIRED_CONFLICT_PATHS or not (
-            _git_has_path(repository, f"{base_ref}:{path}")
-            and _git_has_path(repository, f"{target_ref}:{path}")
+            _git_has_path(repository, f"{base_sha}:{path}")
+            and _git_has_path(repository, f"{target_sha}:{path}")
         ):
             errors.append(f"conflicts: unexpected ledger path {path!r}")
     return ValidationResult(errors)
@@ -789,6 +824,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     conflicts.add_argument("--inventory", type=Path, required=True)
     conflicts.add_argument("--manifest", type=Path, required=True)
     conflicts.add_argument("--ledger", type=Path, required=True)
+    conflicts.add_argument("--repo", type=Path, required=True)
+    conflicts.add_argument("--evidence-root", type=Path, required=True)
+    conflicts.add_argument("--base-sha", required=True)
+    conflicts.add_argument("--target-sha", required=True)
     args = parser.parse_args(argv)
     if args.command == "inventory":
         print(inventory_json(collect_inventory(local_ref=args.local_ref, upstream_ref=args.upstream_ref)))
@@ -804,7 +843,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_sha=args.target_sha,
         )
     else:
-        result = validate_conflicts(args.inventory, args.manifest, args.ledger)
+        result = validate_conflicts(
+            args.inventory,
+            args.manifest,
+            args.ledger,
+            repo=args.repo,
+            evidence_root=args.evidence_root,
+            base_sha=args.base_sha,
+            target_sha=args.target_sha,
+        )
     for error in result.errors:
         print(error)
     return int(bool(result.errors))
