@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -28,6 +28,10 @@ MANIFEST_COLUMNS = (
     "exit_condition",
     "upstream_equivalent_search",
     "pristine_failure_test",
+    "upstream_code_paths",
+    "upstream_docs_paths",
+    "upstream_tests",
+    "runtime_wiring_paths",
 )
 MEDIA_EXTENSIONS = {
     ".avi",
@@ -67,6 +71,10 @@ class ManifestRow:
     exit_condition: str
     upstream_equivalent_search: str = ""
     pristine_failure_test: str = ""
+    upstream_code_paths: list[str] = field(default_factory=list)
+    upstream_docs_paths: list[str] = field(default_factory=list)
+    upstream_tests: list[str] = field(default_factory=list)
+    runtime_wiring_paths: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -122,7 +130,135 @@ def _private_path(path: str) -> bool:
     return candidate.suffix.lower() in MEDIA_EXTENSIONS
 
 
-def validate_row(row: ManifestRow, repo_root: Path | None = None) -> ValidationResult:
+def _git_has_path(repo: Path, reference: str) -> bool:
+    completed = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-e", reference],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return completed.returncode == 0
+
+
+def _is_repo_reference(repo: Path, value: str) -> bool:
+    ref, separator, path = value.partition(":")
+    return bool(separator and ref and path and _git_has_path(repo, f"{ref}:{path}"))
+
+
+def _git_has_ref(repo: Path, reference: str) -> bool:
+    completed = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{reference}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return completed.returncode == 0
+
+
+def _validate_repo_references(
+    contract_id: str, label: str, references: list[str], repo: Path
+) -> list[str]:
+    return [
+        f"{contract_id}: {label} contains invalid repo reference {reference!r}"
+        for reference in references
+        if not _is_repo_reference(repo, reference)
+    ]
+
+
+def _validate_caller_mappings(contract_id: str, callers: list[str], repo: Path) -> list[str]:
+    errors: list[str] = []
+    for caller in callers:
+        source, separator, target = caller.partition("->")
+        if not separator or not _is_repo_reference(repo, source) or not _is_repo_reference(repo, target):
+            errors.append(f"{contract_id}: invalid caller migration mapping {caller!r}")
+    return errors
+
+
+def _resolve_evidence(identifier: str, evidence_root: Path) -> dict[str, object] | None:
+    if not identifier.startswith("evidence://"):
+        return None
+    relative_path = identifier.removeprefix("evidence://")
+    candidate = (evidence_root / relative_path).resolve()
+    if evidence_root.resolve() not in candidate.parents or not candidate.is_file():
+        return None
+    try:
+        payload = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _valid_sha_pair(payload: dict[str, object], base_sha: str, target_sha: str) -> bool:
+    return payload.get("base_sha") == base_sha and payload.get("target_sha") == target_sha
+
+
+def _validate_core_evidence(
+    row: ManifestRow, repo: Path, evidence_root: Path, base_sha: str, target_sha: str
+) -> list[str]:
+    errors: list[str] = []
+    upstream = _resolve_evidence(row.upstream_equivalent_search, evidence_root)
+    if not upstream or not all(
+        [
+            upstream.get("kind") == "upstream-equivalent-search",
+            _valid_sha_pair(upstream, base_sha, target_sha),
+            isinstance(upstream.get("query"), str) and bool(upstream["query"]),
+            isinstance(upstream.get("searched_refs"), list) and bool(upstream["searched_refs"]),
+            isinstance(upstream.get("results"), list) and bool(upstream["results"]),
+        ]
+    ):
+        errors.append(
+            f"{row.contract_id}: malformed upstream-equivalent search evidence {row.upstream_equivalent_search!r}"
+        )
+    else:
+        for searched_ref in upstream["searched_refs"]:
+            if not isinstance(searched_ref, str) or not _git_has_ref(repo, searched_ref):
+                errors.append(
+                    f"{row.contract_id}: upstream search evidence has invalid searched ref {searched_ref!r}"
+                )
+                break
+        result_paths: list[str] = []
+        for result in upstream["results"]:
+            if not isinstance(result, dict) or not isinstance(result.get("ref"), str) or not isinstance(result.get("path"), str):
+                errors.append(
+                    f"{row.contract_id}: malformed upstream-equivalent search evidence {row.upstream_equivalent_search!r}"
+                )
+                break
+            if not _is_repo_reference(repo, f"{result['ref']}:{result['path']}"):
+                errors.append(
+                    f"{row.contract_id}: upstream search result has invalid repo path {result['path']!r}"
+                )
+                break
+            result_paths.append(result["path"])
+        if result_paths and not set(result_paths).intersection(row.retained_paths):
+            errors.append(f"{row.contract_id}: upstream search result path does not match retained paths")
+    pristine = _resolve_evidence(row.pristine_failure_test, evidence_root)
+    if not pristine or not all(
+        [
+            pristine.get("kind") == "pristine-failure",
+            _valid_sha_pair(pristine, base_sha, target_sha),
+            isinstance(pristine.get("test_path"), str),
+            isinstance(pristine.get("nodeid"), str),
+            isinstance(pristine.get("fingerprint"), str) and bool(pristine["fingerprint"]),
+            pristine.get("outcome") == "failed",
+        ]
+    ):
+        errors.append(f"{row.contract_id}: malformed pristine failure evidence {row.pristine_failure_test!r}")
+    elif not _git_has_path(repo, f"{base_sha}:{pristine['test_path']}") or not pristine[
+        "nodeid"
+    ].startswith(f"{pristine['test_path']}::"):
+        errors.append(f"{row.contract_id}: pristine failure evidence has mismatched test path")
+    return errors
+
+
+def validate_row(
+    row: ManifestRow,
+    repo_root: Path | None = None,
+    *,
+    repo: Path | None = None,
+    evidence_root: Path | None = None,
+    base_sha: str | None = None,
+    target_sha: str | None = None,
+) -> ValidationResult:
     """Validate a single portable contract row without accepting unsafe gaps."""
     errors: list[str] = []
     if row.classification not in CLASSIFICATIONS:
@@ -143,11 +279,26 @@ def validate_row(row: ManifestRow, repo_root: Path | None = None) -> ValidationR
         )
     if row.classification == "upstream-equivalent" and not row.callers:
         errors.append(f"{row.contract_id}: upstream-equivalent requires callers")
+    elif row.classification == "upstream-equivalent" and not row.retained_paths:
+        errors.append(f"{row.contract_id}: upstream-equivalent requires retained_paths")
     elif row.classification == "upstream-equivalent" and not all(
-        [row.tests, row.runtime_evidence, row.upstream_equivalent_search]
+        [
+            row.tests,
+            row.runtime_evidence,
+            row.upstream_code_paths,
+            row.upstream_docs_paths,
+            row.upstream_tests,
+            row.runtime_wiring_paths,
+        ]
     ):
         errors.append(
-            f"{row.contract_id}: upstream-equivalent requires tests, runtime_evidence, and upstream_equivalent_search"
+            f"{row.contract_id}: upstream-equivalent requires tests, runtime_evidence, upstream_code_paths, upstream_docs_paths, upstream_tests, and runtime_wiring_paths"
+        )
+    elif row.classification == "upstream-equivalent" and (
+        row.upstream_equivalent_search or row.pristine_failure_test
+    ):
+        errors.append(
+            f"{row.contract_id}: upstream-equivalent must not set core-only evidence records"
         )
 
     root = repo_root
@@ -161,6 +312,25 @@ def validate_row(row: ManifestRow, repo_root: Path | None = None) -> ValidationR
             errors.append(f"{row.contract_id}: private test path {test_path!r}")
         elif root is not None and not (root / test_path).is_file():
             errors.append(f"{row.contract_id}: test path does not exist {test_path!r}")
+    if row.classification in {"port-core-required", "upstream-equivalent"} and repo is not None:
+        errors.extend(_validate_caller_mappings(row.contract_id, row.callers, repo))
+    if row.classification == "upstream-equivalent" and repo is not None:
+        for label, references in (
+            ("upstream_code_paths", row.upstream_code_paths),
+            ("upstream_docs_paths", row.upstream_docs_paths),
+            ("upstream_tests", row.upstream_tests),
+            ("runtime_wiring_paths", row.runtime_wiring_paths),
+        ):
+            errors.extend(_validate_repo_references(row.contract_id, label, references, repo))
+    if (
+        row.classification == "port-core-required"
+        and repo is not None
+        and evidence_root is not None
+        and base_sha is not None
+        and target_sha is not None
+        and not any("requires" in error for error in errors)
+    ):
+        errors.extend(_validate_core_evidence(row, repo, evidence_root, base_sha, target_sha))
     return ValidationResult(errors)
 
 
@@ -191,7 +361,14 @@ def _load_inventory(path: Path) -> tuple[list[InventoryRow] | None, ValidationRe
 
 
 def validate_manifest(
-    path: Path, repo_root: Path | None = None, inventory_path: Path | None = None
+    path: Path,
+    repo_root: Path | None = None,
+    inventory_path: Path | None = None,
+    *,
+    repo: Path | None = None,
+    evidence_root: Path | None = None,
+    base_sha: str | None = None,
+    target_sha: str | None = None,
 ) -> ValidationResult:
     """Validate a contract manifest and every filesystem claim it makes."""
     try:
@@ -220,13 +397,26 @@ def validate_manifest(
             exit_condition=values["exit_condition"],
             upstream_equivalent_search=values["upstream_equivalent_search"],
             pristine_failure_test=values["pristine_failure_test"],
+            upstream_code_paths=_split_values(values["upstream_code_paths"]),
+            upstream_docs_paths=_split_values(values["upstream_docs_paths"]),
+            upstream_tests=_split_values(values["upstream_tests"]),
+            runtime_wiring_paths=_split_values(values["runtime_wiring_paths"]),
         )
         if not row.contract_id:
             errors.append("manifest: empty contract_id")
         elif row.contract_id in seen:
             errors.append(f"{row.contract_id}: duplicate contract_id")
         seen.add(row.contract_id)
-        errors.extend(validate_row(row, root).errors)
+        errors.extend(
+            validate_row(
+                row,
+                root,
+                repo=repo,
+                evidence_root=evidence_root,
+                base_sha=base_sha,
+                target_sha=target_sha,
+            ).errors
+        )
         for retained_path in row.retained_paths:
             claimed_paths[retained_path] = claimed_paths.get(retained_path, 0) + 1
     if inventory_path is not None:
@@ -296,11 +486,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest = subcommands.add_parser("validate-manifest")
     manifest.add_argument("path", type=Path)
     manifest.add_argument("--inventory", type=Path, required=True)
+    manifest.add_argument("--repo", type=Path, required=True)
+    manifest.add_argument("--evidence-root", type=Path, required=True)
+    manifest.add_argument("--base-sha", required=True)
+    manifest.add_argument("--target-sha", required=True)
     args = parser.parse_args(argv)
     if args.command == "inventory":
         print(inventory_json(collect_inventory(local_ref=args.local_ref, upstream_ref=args.upstream_ref)))
         return 0
-    result = validate_manifest(args.path, inventory_path=args.inventory)
+    result = validate_manifest(
+        args.path,
+        repo_root=args.repo,
+        inventory_path=args.inventory,
+        repo=args.repo,
+        evidence_root=args.evidence_root,
+        base_sha=args.base_sha,
+        target_sha=args.target_sha,
+    )
     for error in result.errors:
         print(error)
     return int(bool(result.errors))

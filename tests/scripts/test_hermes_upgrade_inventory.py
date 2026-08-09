@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 from scripts.hermes_upgrade_inventory import (
     ManifestRow,
@@ -10,12 +11,48 @@ from scripts.hermes_upgrade_inventory import (
 )
 
 
+def _repo_with_evidence(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for command in (
+        ["git", "init", str(repo)],
+        ["git", "-C", str(repo), "config", "user.email", "tests@example.com"],
+        ["git", "-C", str(repo), "config", "user.name", "Tests"],
+    ):
+        subprocess.run(command, check=True, capture_output=True, text=True)
+    for relative_path in (
+        "agent/source.py",
+        "agent/target.py",
+        "docs/target.md",
+        "tests/target_test.py",
+        "runtime/wiring.py",
+        "tests/pristine_test.py",
+    ):
+        path = repo / relative_path
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("# evidence\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "evidence"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return repo, sha
+
+
 def test_manifest_rejects_unknown_classification(tmp_path):
     manifest = tmp_path / "manifest.md"
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
         "|---|---|---|---|---|---|---|---|---|---|\n"
-        "| slack-media | keep-forever | cron | gateway/delivery.py | tests/gateway/test_delivery.py | rehearsal | local-only | none | | |\n"
+        "| slack-media | keep-forever | cron | gateway/delivery.py | tests/gateway/test_delivery.py | rehearsal | local-only | none | | | | | | |\n"
     )
 
     assert validate_manifest(manifest).errors == [
@@ -46,10 +83,10 @@ def test_manifest_rejects_duplicate_unknown_and_private_artifacts(tmp_path):
     source_path.write_text("# versionable source module\n")
     manifest = tmp_path / "manifest.md"
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
         "|---|---|---|---|---|---|---|---|---|---|\n"
-        "| media | discard | | state.db | | | local-only | | | |\n"
-        "| media | upstream-equivalent | | cache/run.json; gateway/delivery_ledger.py | | | versionable | | | |\n"
+        "| media | discard | | state.db | | | local-only | | | | | | | |\n"
+        "| media | upstream-equivalent | | cache/run.json; gateway/delivery_ledger.py | | | versionable | | | | | | | |\n"
     )
 
     assert validate_manifest(manifest, repo_root=tmp_path).errors == [
@@ -63,9 +100,9 @@ def test_manifest_rejects_duplicate_unknown_and_private_artifacts(tmp_path):
 def test_manifest_rejects_missing_columns_and_missing_versionable_paths(tmp_path):
     manifest = tmp_path / "manifest.md"
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | upstream_equivalent_search | pristine_failure_test |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
         "|---|---|---|---|---|---|---|---|---|\n"
-        "| turn | port-core-required | cron | agent/missing.py | tests/missing.py | rehearsal | versionable | search | tests/pristine.py |\n"
+        "| turn | port-core-required | cron | agent/missing.py | tests/missing.py | rehearsal | versionable | search | tests/pristine.py | | | | |\n"
     )
 
     assert validate_manifest(manifest, repo_root=tmp_path).errors == [
@@ -86,9 +123,9 @@ def test_core_port_requires_upstream_search_and_pristine_failure_test(tmp_path):
         path.write_text("# evidence\n")
     manifest = tmp_path / "manifest.md"
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
         "|---|---|---|---|---|---|---|---|---|---|\n"
-        "| turn-control | port-core-required | cron | agent/turn_control.py | tests/turn_control.py | rehearsal | versionable | remove after upstream | | |\n"
+        "| turn-control | port-core-required | cron | agent/turn_control.py | tests/turn_control.py | rehearsal | versionable | remove after upstream | | | | | | |\n"
     )
 
     assert validate_manifest(manifest, repo_root=tmp_path).errors == [
@@ -112,9 +149,9 @@ def test_manifest_inventory_requires_one_classification_per_local_path(tmp_path)
     )
     manifest = tmp_path / "manifest.md"
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
         "|---|---|---|---|---|---|---|---|---|---|\n"
-        "| a | discard | | agent/a.py | | | versionable | | | |\n"
+        "| a | discard | | agent/a.py | | | versionable | | | | | | | |\n"
     )
 
     assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == [
@@ -122,14 +159,157 @@ def test_manifest_inventory_requires_one_classification_per_local_path(tmp_path)
     ]
 
     manifest.write_text(
-        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test |\n"
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
         "|---|---|---|---|---|---|---|---|---|---|\n"
-        "| a | discard | | agent/a.py; agent/b.py | | | versionable | | | |\n"
-        "| b | discard | | agent/b.py | | | versionable | | | |\n"
+        "| a | discard | | agent/a.py; agent/b.py | | | versionable | | | | | | | |\n"
+        "| b | discard | | agent/b.py | | | versionable | | | | | | | |\n"
     )
     assert validate_manifest(manifest, repo_root=tmp_path, inventory_path=inventory).errors == [
         "manifest: local inventory path classified more than once 'agent/b.py'"
     ]
+
+
+def test_upstream_equivalent_rejects_dummy_repo_evidence(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path)
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        "| equivalent | upstream-equivalent | HEAD:agent/source.py->HEAD:agent/target.py | agent/source.py | tests/target_test.py | runtime/wiring.py | versionable | | dummy | | missing | fake-doc | fake-test | fake-wiring |\n"
+    )
+
+    assert validate_manifest(
+        manifest,
+        repo_root=repo,
+        repo=repo,
+        evidence_root=tmp_path / "evidence",
+        base_sha=sha,
+        target_sha=sha,
+    ).errors == [
+        "equivalent: upstream-equivalent must not set core-only evidence records",
+        "equivalent: upstream_code_paths contains invalid repo reference 'missing'",
+        "equivalent: upstream_docs_paths contains invalid repo reference 'fake-doc'",
+        "equivalent: upstream_tests contains invalid repo reference 'fake-test'",
+        "equivalent: runtime_wiring_paths contains invalid repo reference 'fake-wiring'",
+    ]
+
+
+def test_core_port_rejects_missing_or_malformed_evidence_records(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path)
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir()
+    (evidence_root / "upstream.json").write_text("{}")
+    (evidence_root / "pristine.json").write_text("{}")
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        "| core | port-core-required | HEAD:agent/source.py->HEAD:agent/target.py | agent/target.py | tests/target_test.py | runtime/wiring.py | versionable | remove | evidence://upstream.json | evidence://pristine.json | | | | |\n"
+    )
+
+    assert validate_manifest(
+        manifest,
+        repo_root=repo,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=sha,
+        target_sha=sha,
+    ).errors == [
+        "core: malformed upstream-equivalent search evidence 'evidence://upstream.json'",
+        "core: malformed pristine failure evidence 'evidence://pristine.json'",
+    ]
+
+
+def test_core_port_rejects_evidence_with_an_unsearched_ref(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path)
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir()
+    (evidence_root / "upstream.json").write_text(
+        json.dumps(
+            {
+                "kind": "upstream-equivalent-search",
+                "base_sha": sha,
+                "target_sha": sha,
+                "query": "turn control",
+                "searched_refs": ["missing-ref"],
+                "results": [{"ref": "HEAD", "path": "agent/target.py"}],
+            }
+        )
+    )
+    (evidence_root / "pristine.json").write_text(
+        json.dumps(
+            {
+                "kind": "pristine-failure",
+                "base_sha": sha,
+                "target_sha": sha,
+                "test_path": "tests/pristine_test.py",
+                "nodeid": "tests/pristine_test.py::test_contract",
+                "fingerprint": "sha256:abc",
+                "outcome": "failed",
+            }
+        )
+    )
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        "| core | port-core-required | HEAD:agent/source.py->HEAD:agent/target.py | agent/target.py | tests/target_test.py | runtime/wiring.py | versionable | remove | evidence://upstream.json | evidence://pristine.json | | | | |\n"
+    )
+
+    assert validate_manifest(
+        manifest,
+        repo_root=repo,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=sha,
+        target_sha=sha,
+    ).errors == ["core: upstream search evidence has invalid searched ref 'missing-ref'"]
+
+
+def test_core_port_rejects_evidence_result_for_another_path(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path)
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir()
+    (evidence_root / "upstream.json").write_text(
+        json.dumps(
+            {
+                "kind": "upstream-equivalent-search",
+                "base_sha": sha,
+                "target_sha": sha,
+                "query": "turn control",
+                "searched_refs": ["HEAD"],
+                "results": [{"ref": "HEAD", "path": "docs/target.md"}],
+            }
+        )
+    )
+    (evidence_root / "pristine.json").write_text(
+        json.dumps(
+            {
+                "kind": "pristine-failure",
+                "base_sha": sha,
+                "target_sha": sha,
+                "test_path": "tests/pristine_test.py",
+                "nodeid": "tests/pristine_test.py::test_contract",
+                "fingerprint": "sha256:abc",
+                "outcome": "failed",
+            }
+        )
+    )
+    manifest = tmp_path / "manifest.md"
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        "| core | port-core-required | HEAD:agent/source.py->HEAD:agent/target.py | agent/target.py | tests/target_test.py | runtime/wiring.py | versionable | remove | evidence://upstream.json | evidence://pristine.json | | | | |\n"
+    )
+
+    assert validate_manifest(
+        manifest,
+        repo_root=repo,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=sha,
+        target_sha=sha,
+    ).errors == ["core: upstream search result path does not match retained paths"]
 
 
 def test_inventory_uses_merge_base_sorts_paths_and_has_stable_json():
