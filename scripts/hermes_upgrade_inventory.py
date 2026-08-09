@@ -166,7 +166,7 @@ def _git_has_path(repo: Path, reference: str) -> bool:
     completed = subprocess.run(
         ["git", "-C", str(repo), "cat-file", "-e", reference],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         check=False,
     )
     return completed.returncode == 0
@@ -176,7 +176,7 @@ def _git_has_blob(repo: Path, reference: str) -> bool:
     completed = subprocess.run(
         ["git", "-C", str(repo), "cat-file", "-t", reference],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         check=False,
     )
     return completed.returncode == 0 and completed.stdout.strip() == "blob"
@@ -208,7 +208,7 @@ def _git_resolve_ref(repo: Path, reference: str) -> str | None:
     completed = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", f"{reference}^{{commit}}"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         check=False,
     )
     return completed.stdout.strip() if completed.returncode == 0 else None
@@ -833,7 +833,7 @@ def validate_manifest(
 
 
 def _default_run(command: list[str]) -> str:
-    return subprocess.check_output(command, text=True)
+    return subprocess.check_output(command, text=True, encoding="utf-8")
 
 
 def _diff_paths(output: str) -> list[tuple[str, str]]:
