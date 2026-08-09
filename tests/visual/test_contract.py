@@ -23,3 +23,13 @@ def test_unavailable_visual_delivery_has_no_stale_artifact() -> None:
     from agent.visual import build_visual_delivery
 
     assert build_visual_delivery([]) == {"status": "unavailable", "delivery_manifest": []}
+
+
+def test_promotion_service_persists_only_auditable_rollbackable_records(tmp_path) -> None:
+    from agent.visual.promotion_store import PromotionStore
+
+    store = PromotionStore(tmp_path / "promotions.json")
+    assert store.promote({"confidence": 0.9})["promotable"] is False
+    accepted = store.promote({"confidence": 0.9, "rollback": "disable", "audit_evidence": "fixture"})
+    assert accepted["promotable"] is True
+    assert store.records() == [accepted]

@@ -606,6 +606,19 @@ def finalize_turn(
         except Exception as exc:
             logger.warning("post_llm_call hook failed: %s", exc)
 
+    # Consume the public subset of Task 7's opaque envelope only after hooks
+    # have observed it. No controller implementation or gateway lifecycle is
+    # imported here; the action contract is deliberately host-neutral.
+    if isinstance(turn_control, Mapping):
+        from agent.turn_control import apply_external_action
+
+        action_effect = apply_external_action(turn_control)
+        if action_effect is not None:
+            turn_control_status = str(action_effect["status"])
+            turn_control_completed = bool(action_effect["completed"])
+            if not turn_control_completed:
+                completed = False
+
     # Context engine observation hook: notify the active engine that this
     # turn has finished, with the finalized transcript. Complements the
     # per-request select_context() hook (selection before the request;

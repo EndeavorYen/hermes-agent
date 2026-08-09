@@ -1,0 +1,6 @@
+name: story-video
+version: 1.0.0
+description: Deterministic story-video planning through registered visual tools.
+kind: standalone
+provides_tools:
+  - story_video_control

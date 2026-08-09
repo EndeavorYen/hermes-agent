@@ -239,3 +239,16 @@ def test_external_action_contract_fails_closed_for_unknown_action() -> None:
 
     assert resolve_external_action({"action": "execute"}) is None
 
+
+def test_finalizer_applies_redirect_envelope_and_exhausted_correction_budget(monkeypatch):
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lambda *_args, **_kwargs: [])
+    result = finalize_turn(
+        _Agent(), final_response="host response", api_call_count=1, interrupted=False,
+        failed=False, messages=[{"role": "user", "content": "request"}, {"role": "assistant", "content": "host response"}],
+        conversation_history=[], effective_task_id="task-1", turn_id="turn-1",
+        user_message="request", original_user_message="request", _should_review_memory=False,
+        _turn_exit_reason="text_response(final)",
+        turn_control={"action": "redirect", "bounded_correction": {"remaining": 0}},
+    )
+    assert result["completed"] is False
+    assert result["turn_control_finalization"] == {"status": "budget_exhausted", "completed": False}

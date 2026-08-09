@@ -32,4 +32,22 @@ def resolve_external_action(envelope: Mapping[str, Any] | None) -> dict[str, Any
     return {field: envelope[field] for field in _FIELDS if field in envelope}
 
 
-__all__ = ["resolve_external_action", "resolve_turn_origin"]
+def apply_external_action(envelope: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Return the host-neutral completion effect for an accepted action.
+
+    The controller remains opaque: this only bounds repeat correction and
+    translates the four public actions into finalizer-safe status metadata.
+    """
+    action = resolve_external_action(envelope)
+    if action is None:
+        return None
+    correction = action.get("bounded_correction")
+    remaining = correction.get("remaining") if isinstance(correction, Mapping) else None
+    if action["action"] == "redirect" and isinstance(remaining, int) and remaining <= 0:
+        return {"status": "budget_exhausted", "completed": False, "action": "unavailable"}
+    if action["action"] in {"redirect", "unavailable"}:
+        return {"status": str(action["action"]), "completed": False, "action": action["action"]}
+    return {"status": str(action["action"]), "completed": True, "action": action["action"]}
+
+
+__all__ = ["apply_external_action", "resolve_external_action", "resolve_turn_origin"]

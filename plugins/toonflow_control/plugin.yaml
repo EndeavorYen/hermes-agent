@@ -1,0 +1,7 @@
+name: toonflow-control
+version: 1.0.0
+description: Offline-safe ToonFlow control and durable continuation plugin.
+kind: standalone
+provides_tools:
+  - toonflow_capabilities
+  - toonflow_run_status
