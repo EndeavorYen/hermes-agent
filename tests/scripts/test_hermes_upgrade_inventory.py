@@ -99,39 +99,146 @@ def test_upstream_equivalent_rejects_private_like_path_not_tracked_at_target(tmp
     ]
 
 
-def test_discard_claims_private_like_paths_without_retaining_them(tmp_path):
-    for relative_path in (
-        ".env",
-        ".env.example",
-        ".envrc",
-        "state.db",
-        "cache/run.json",
-        "infographic/source/infographic.png",
-    ):
-        path = tmp_path / relative_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("local-only\n")
+def _write_discard_manifest(path, *, retained_path, privacy="local-only", runtime_evidence="evidence://discard.json"):
+    path.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        f"| discarded-local-artifact | discard | | {retained_path} | | {runtime_evidence} | {privacy} | not ported | | | | | | |\n"
+    )
 
-    assert validate_row(
-        ManifestRow(
-            contract_id="discarded-local-artifacts",
-            classification="discard",
-            callers=[],
-            retained_paths=[
-                ".env",
-                ".env.example",
-                ".envrc",
-                "state.db",
-                "cache/run.json",
-                "infographic/source/infographic.png",
-            ],
-            tests=[],
-            runtime_evidence="",
-            privacy="local-only",
-            exit_condition="",
+
+def _write_discard_evidence(evidence_root, sha, **overrides):
+    payload = {
+        "kind": "local-zero-caller-search",
+        "base_sha": sha,
+        "target_sha": sha,
+        "command": "git grep -n -- .env",
+        "query": ".env",
+        "searched_scopes": ["agent", "gateway"],
+        "current_callers": [],
+        "conclusion": "zero-callers",
+    }
+    payload.update(overrides)
+    evidence_root.mkdir(exist_ok=True)
+    (evidence_root / "discard.json").write_text(json.dumps(payload))
+
+
+def _discard_inventory(path, retained_path):
+    path.write_text(
+        inventory_json([InventoryRow(retained_path, "local", "A", False)])
+    )
+
+
+def test_discard_private_path_requires_inventory_backed_zero_caller_evidence_via_cli(tmp_path):
+    repo, sha = _repo_with_evidence(tmp_path)
+    manifest = tmp_path / "manifest.md"
+    inventory = tmp_path / "inventory.json"
+    evidence_root = tmp_path / "evidence"
+    _write_discard_manifest(manifest, retained_path=".env")
+    _discard_inventory(inventory, ".env")
+    _write_discard_evidence(evidence_root, sha)
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/hermes_upgrade_inventory.py",
+            "validate-manifest",
+            str(manifest),
+            "--inventory",
+            str(inventory),
+            "--repo",
+            str(repo),
+            "--evidence-root",
+            str(evidence_root),
+            "--base-sha",
+            sha,
+            "--target-sha",
+            sha,
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == ""
+    assert completed.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("retained_path", "privacy", "evidence_overrides", "expected"),
+    [
+        (
+            ".env",
+            "local-only",
+            None,
+            "discarded-local-artifact: discard private retained path not in non-deleted local inventory '.env'",
         ),
-        repo_root=tmp_path,
-    ).errors == []
+        (
+            ".env",
+            "versionable",
+            None,
+            "discarded-local-artifact: discard private retained paths require local-only/not-ported privacy",
+        ),
+        (
+            ".env",
+            "local-only",
+            None,
+            "discarded-local-artifact: missing discard zero-caller search evidence",
+        ),
+        (
+            ".env",
+            "local-only",
+            {"kind": "unexpected"},
+            "discarded-local-artifact: malformed discard zero-caller search evidence 'evidence://discard.json'",
+        ),
+        (
+            ".env",
+            "local-only",
+            {"query": " "},
+            "discarded-local-artifact: malformed discard zero-caller search evidence 'evidence://discard.json'",
+        ),
+        (
+            ".env",
+            "local-only",
+            {"base_sha": "other"},
+            "discarded-local-artifact: discard zero-caller evidence SHA pair does not match validation context",
+        ),
+        (
+            ".env",
+            "local-only",
+            {"current_callers": ["agent/runtime.py"]},
+            "discarded-local-artifact: discard zero-caller evidence current_callers must be empty",
+        ),
+    ],
+)
+def test_discard_private_path_rejects_arbitrary_or_bad_evidence(
+    tmp_path, retained_path, privacy, evidence_overrides, expected
+):
+    repo, sha = _repo_with_evidence(tmp_path)
+    manifest = tmp_path / "manifest.md"
+    inventory = tmp_path / "inventory.json"
+    evidence_root = tmp_path / "evidence"
+    _write_discard_manifest(manifest, retained_path=retained_path, privacy=privacy)
+    if evidence_overrides is not None:
+        _write_discard_evidence(evidence_root, sha, **evidence_overrides)
+    else:
+        evidence_root.mkdir()
+    if expected.endswith("local inventory '.env'"):
+        inventory.write_text(inventory_json([]))
+    else:
+        _discard_inventory(inventory, retained_path)
+
+    assert expected in validate_manifest(
+        manifest,
+        repo_root=repo,
+        inventory_path=inventory,
+        repo=repo,
+        evidence_root=evidence_root,
+        base_sha=sha,
+        target_sha=sha,
+    ).errors
 
 
 @pytest.mark.parametrize("classification", ["port-as-config/plugin/skill", "port-core-required"])
@@ -240,6 +347,8 @@ def test_manifest_rejects_duplicate_unknown_and_private_artifacts(tmp_path):
     )
 
     assert validate_manifest(manifest, repo_root=tmp_path).errors == [
+        "media: discard private retained path not in non-deleted local inventory 'state.db'",
+        "media: missing discard zero-caller search evidence",
         "media: duplicate contract_id",
         "media: upstream-equivalent requires callers",
         "media: private retained path 'cache/run.json'",

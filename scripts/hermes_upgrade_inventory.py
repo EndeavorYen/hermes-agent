@@ -324,6 +324,60 @@ def _validate_core_evidence(
     return errors
 
 
+def _validate_discard_private_paths(
+    row: ManifestRow,
+    private_paths: list[str],
+    local_inventory_paths: set[str] | None,
+    repo: Path | None,
+    evidence_root: Path | None,
+    base_sha: str | None,
+    target_sha: str | None,
+) -> list[str]:
+    errors: list[str] = []
+    for retained_path in private_paths:
+        if local_inventory_paths is None or retained_path not in local_inventory_paths:
+            errors.append(
+                f"{row.contract_id}: discard private retained path not in non-deleted local inventory {retained_path!r}"
+            )
+    if row.privacy.strip().lower() not in {"local-only", "not-ported", "local-only/not-ported"}:
+        errors.append(
+            f"{row.contract_id}: discard private retained paths require local-only/not-ported privacy"
+        )
+    if not row.runtime_evidence.startswith("evidence://") or evidence_root is None:
+        return errors + [f"{row.contract_id}: missing discard zero-caller search evidence"]
+    evidence = _resolve_evidence(row.runtime_evidence, evidence_root)
+    if not evidence:
+        return errors + [f"{row.contract_id}: missing discard zero-caller search evidence"]
+    if not all(
+        [
+            evidence.get("kind") == "local-zero-caller-search",
+            isinstance(evidence.get("base_sha"), str),
+            isinstance(evidence.get("target_sha"), str),
+            isinstance(evidence.get("command"), str) and bool(evidence["command"].strip()),
+            isinstance(evidence.get("query"), str) and bool(evidence["query"].strip()),
+            isinstance(evidence.get("searched_scopes"), list)
+            and bool(evidence["searched_scopes"])
+            and all(isinstance(scope, str) and scope.strip() for scope in evidence["searched_scopes"]),
+            isinstance(evidence.get("current_callers"), list),
+            evidence.get("conclusion") == "zero-callers",
+        ]
+    ):
+        return errors + [
+            f"{row.contract_id}: malformed discard zero-caller search evidence {row.runtime_evidence!r}"
+        ]
+    if base_sha is None or target_sha is None or not _valid_sha_pair(evidence, base_sha, target_sha):
+        return errors + [
+            f"{row.contract_id}: discard zero-caller evidence SHA pair does not match validation context"
+        ]
+    if repo is None or _git_resolve_ref(repo, base_sha) != base_sha or _git_resolve_ref(repo, target_sha) != target_sha:
+        return errors + [
+            f"{row.contract_id}: discard zero-caller evidence SHA pair does not resolve in repository"
+        ]
+    if evidence["current_callers"]:
+        errors.append(f"{row.contract_id}: discard zero-caller evidence current_callers must be empty")
+    return errors
+
+
 def validate_row(
     row: ManifestRow,
     repo_root: Path | None = None,
@@ -332,6 +386,7 @@ def validate_row(
     evidence_root: Path | None = None,
     base_sha: str | None = None,
     target_sha: str | None = None,
+    local_inventory_paths: set[str] | None = None,
 ) -> ValidationResult:
     """Validate a single portable contract row without accepting unsafe gaps."""
     errors: list[str] = []
@@ -376,8 +431,23 @@ def validate_row(
         )
 
     root = repo_root
+    private_retained_paths = [path for path in row.retained_paths if _private_path(path)]
+    if row.classification == "discard" and private_retained_paths:
+        errors.extend(
+            _validate_discard_private_paths(
+                row,
+                private_retained_paths,
+                local_inventory_paths,
+                repo,
+                evidence_root,
+                base_sha,
+                target_sha,
+            )
+        )
     for retained_path in row.retained_paths:
         if _private_path(retained_path):
+            if row.classification == "discard":
+                continue
             if not _allows_private_retained_path(row, retained_path, repo, target_sha):
                 if row.classification == "upstream-equivalent" and repo is not None and target_sha is not None:
                     errors.append(
@@ -606,6 +676,15 @@ def validate_manifest(
     seen: set[str] = set()
     claimed_paths: dict[str, int] = {}
     root = (repo_root or Path.cwd()) if check_paths else None
+    inventory_rows: list[InventoryRow] | None = None
+    local_paths: set[str] | None = None
+    if inventory_path is not None:
+        inventory_rows, inventory_result = _load_inventory(inventory_path)
+        errors.extend(inventory_result.errors)
+        if inventory_rows is not None:
+            local_paths = {
+                row.path for row in inventory_rows if row.side == "local" and row.status != "D"
+            }
     for values in raw_rows:
         row = ManifestRow(
             contract_id=values["contract_id"],
@@ -636,25 +715,20 @@ def validate_manifest(
                 evidence_root=evidence_root,
                 base_sha=base_sha,
                 target_sha=target_sha,
+                local_inventory_paths=local_paths,
             ).errors
         )
         for retained_path in row.retained_paths:
             claimed_paths[retained_path] = claimed_paths.get(retained_path, 0) + 1
-    if inventory_path is not None:
-        inventory_rows, inventory_result = _load_inventory(inventory_path)
-        errors.extend(inventory_result.errors)
-        if inventory_rows is not None:
-            local_paths = {
-                row.path for row in inventory_rows if row.side == "local" and row.status != "D"
-            }
-            for local_path in sorted(local_paths):
-                claims = claimed_paths.get(local_path, 0)
-                if claims == 0:
-                    errors.append(f"manifest: local inventory path unclassified {local_path!r}")
-                elif claims > 1:
-                    errors.append(
-                        f"manifest: local inventory path classified more than once {local_path!r}"
-                    )
+    if local_paths is not None:
+        for local_path in sorted(local_paths):
+            claims = claimed_paths.get(local_path, 0)
+            if claims == 0:
+                errors.append(f"manifest: local inventory path unclassified {local_path!r}")
+            elif claims > 1:
+                errors.append(
+                    f"manifest: local inventory path classified more than once {local_path!r}"
+                )
     return ValidationResult(errors)
 
 
