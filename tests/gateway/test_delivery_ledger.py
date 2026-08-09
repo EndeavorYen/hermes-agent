@@ -207,6 +207,24 @@ class TestGatewayRedeliverySweep:
         assert sent["content"].startswith(dl.RECOVERED_MARKER)
         assert sent["content"].endswith("the final answer")
 
+    @pytest.mark.asyncio
+    async def test_delivered_obligation_is_never_replayed_after_runner_restart(self):
+        """A terminal ledger row must not reach a connected adapter on boot.
+
+        This fails if the runner's sweep ever includes ``delivered`` rows,
+        which would turn a restart into a duplicate outbound delivery.
+        """
+        _record()
+        dl.mark_delivered("ob-1")
+        _orphan("ob-1")
+        adapter = self._adapter()
+        runner = self._runner(adapter)
+
+        assert await runner._redeliver_pending_obligations() == 0
+        adapter.send.assert_not_awaited()
+        assert _row("ob-1")["state"] == "delivered"
+        runner._async_session_store.clear_resume_pending.assert_not_awaited()
+
     @pytest.mark.parametrize(
         ("send_success", "ledger_method"),
         [(True, "mark_delivered"), (False, "mark_failed")],

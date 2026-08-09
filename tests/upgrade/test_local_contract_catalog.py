@@ -50,14 +50,14 @@ CATALOG = {
     },
     "slack-visual-reference-intake": {
         "test_path": "tests/gateway/test_visual_reference_context.py",
-        "status": "planned",
+        "status": "present",
     },
     "restart-redelivery-dedupe": {
         "test_path": "tests/gateway/test_delivery_ledger.py",
         "status": "present",
     },
     "external-turn-control": {
-        "test_path": "tests/agent/test_turn_control_contract.py",
+        "test_path": "tests/agent/test_external_turn_control_actions.py",
         "status": "planned",
     },
     "visual-agent-mode": {
@@ -111,7 +111,6 @@ EXPECTED_CONTRACT_IDS = {
 
 PLANNED_LOCAL_CONTRACTS = {
     "external-turn-control",
-    "slack-visual-reference-intake",
     "visual-agent-mode",
     "visual-learning-audit",
     "story-video",
@@ -137,6 +136,20 @@ def test_current_contract_test_status_is_actionable(contract_id):
 
 def test_catalog_contains_each_named_task5_contract_exactly_once():
     assert set(CATALOG) == EXPECTED_CONTRACT_IDS
+
+
+def test_slack_visual_reference_contract_is_present_after_task8_proof():
+    assert CATALOG["slack-visual-reference-intake"] == {
+        "test_path": "tests/gateway/test_visual_reference_context.py",
+        "status": "present",
+    }
+
+
+def test_external_turn_control_stays_planned_for_directive_enforcement():
+    assert CATALOG["external-turn-control"] == {
+        "test_path": "tests/agent/test_external_turn_control_actions.py",
+        "status": "planned",
+    }
 
 
 def test_only_enumerated_local_contracts_are_planned():
