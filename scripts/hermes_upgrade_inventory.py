@@ -421,6 +421,9 @@ def _load_conflict_ledger(path: Path) -> tuple[list[dict[str, str]] | None, Vali
     if len(lines) < 2:
         return None, ValidationResult(["ledger: no conflict rows"])
     headers = _split_cells(lines[0])
+    duplicate_headers = sorted({header for header in headers if headers.count(header) > 1})
+    if duplicate_headers:
+        return None, ValidationResult([f"ledger: duplicate column header {duplicate_headers[0]!r}"])
     missing = [column for column in CONFLICT_LEDGER_COLUMNS if column not in headers]
     if missing:
         return None, ValidationResult([f"ledger: missing columns: {', '.join(missing)}"])
@@ -441,14 +444,35 @@ def _load_conflict_ledger(path: Path) -> tuple[list[dict[str, str]] | None, Vali
 
 def _manifest_conflict_claims(path: Path) -> tuple[dict[str, int] | None, ValidationResult]:
     try:
-        headers, rows = parse_markdown_table(path)
+        lines = [
+            line for line in path.read_text(encoding="utf-8").splitlines() if line.strip().startswith("|")
+        ]
     except OSError:
         return None, ValidationResult(["manifest: evidence does not exist"])
+    if len(lines) < 2:
+        return None, ValidationResult(["manifest: no contract rows"])
+    headers = _split_cells(lines[0])
+    duplicate_headers = sorted({header for header in headers if headers.count(header) > 1})
+    if duplicate_headers:
+        return None, ValidationResult([f"manifest: duplicate column header {duplicate_headers[0]!r}"])
     missing = [column for column in MANIFEST_COLUMNS if column not in headers]
     if missing:
         return None, ValidationResult([f"manifest: missing columns: {', '.join(missing)}"])
+    if not _is_separator(_split_cells(lines[1])):
+        return None, ValidationResult(["manifest: malformed table"])
+    rows: list[dict[str, str]] = []
+    for line in lines[2:]:
+        cells = _split_cells(line)
+        if _is_separator(cells):
+            continue
+        if len(cells) != len(headers):
+            return None, ValidationResult(["manifest: malformed row"])
+        rows.append(dict(zip(headers, cells, strict=True)))
     if not rows:
         return None, ValidationResult(["manifest: no contract rows"])
+    manifest_result = validate_manifest(path, check_paths=False)
+    if manifest_result.errors:
+        return None, manifest_result
     claims: dict[str, int] = {}
     for row in rows:
         for retained_path in _split_values(row["retained_paths"]):
@@ -536,6 +560,7 @@ def validate_manifest(
     evidence_root: Path | None = None,
     base_sha: str | None = None,
     target_sha: str | None = None,
+    check_paths: bool = True,
 ) -> ValidationResult:
     """Validate a contract manifest and every filesystem claim it makes."""
     try:
@@ -551,7 +576,7 @@ def validate_manifest(
     errors: list[str] = []
     seen: set[str] = set()
     claimed_paths: dict[str, int] = {}
-    root = repo_root or Path.cwd()
+    root = (repo_root or Path.cwd()) if check_paths else None
     for values in raw_rows:
         row = ManifestRow(
             contract_id=values["contract_id"],

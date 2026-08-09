@@ -480,6 +480,78 @@ def test_validate_conflicts_rejects_a_malformed_ledger_row(tmp_path):
     assert validate_conflicts(inventory, manifest, ledger).errors == ["ledger: malformed row"]
 
 
+def test_validate_conflicts_rejects_duplicate_ledger_headers(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_paths=[],
+        ledger_rows=[("agent/untracked.py", "discard", "agent/untracked.py")],
+    )
+    ledger.write_text(
+        ledger.read_text().replace(
+            "| path | upstream_base |", "| path | path | upstream_base |", 1
+        )
+    )
+
+    assert validate_conflicts(inventory, manifest, ledger).errors == [
+        "ledger: duplicate column header 'path'"
+    ]
+
+
+def test_validate_conflicts_cli_rejects_malformed_and_duplicate_manifest_rows(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[
+            {"path": "agent/kept.py", "side": "local", "status": "M", "overlap": True},
+            {"path": "agent/kept.py", "side": "upstream", "status": "M", "overlap": True},
+        ],
+        manifest_paths=["agent/kept.py"],
+        ledger_rows=[("agent/kept.py", "discard", "agent/kept.py")],
+    )
+    command = [
+        sys.executable,
+        "scripts/hermes_upgrade_inventory.py",
+        "validate-conflicts",
+        "--inventory",
+        str(inventory),
+        "--manifest",
+        str(manifest),
+        "--ledger",
+        str(ledger),
+    ]
+
+    manifest.write_text(manifest.read_text() + "| malformed | discard |\n")
+    malformed = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert malformed.returncode == 1
+    assert malformed.stdout == "manifest: malformed row\n"
+    assert malformed.stderr == ""
+
+    manifest.write_text(
+        "| contract_id | classification | callers | retained_paths | tests | runtime_evidence | privacy | exit_condition | upstream_equivalent_search | pristine_failure_test | upstream_code_paths | upstream_docs_paths | upstream_tests | runtime_wiring_paths |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+        "| contract | discard | search | agent/kept.py | | | versionable | | | | | | | |\n"
+        "| contract | discard | search | agent/kept.py | | | versionable | | | | | | | |\n"
+    )
+    duplicate = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert duplicate.returncode == 1
+    assert duplicate.stdout == "contract: duplicate contract_id\n"
+    assert duplicate.stderr == ""
+
+
+def test_validate_conflicts_reuses_manifest_row_validation(tmp_path):
+    inventory, manifest, ledger = _write_conflict_inputs(
+        tmp_path,
+        inventory_rows=[],
+        manifest_paths=[],
+        ledger_rows=[("agent/untracked.py", "discard", "agent/untracked.py")],
+    )
+    manifest.write_text(manifest.read_text().replace("| contract | discard |", "| contract | unknown |"))
+
+    assert validate_conflicts(inventory, manifest, ledger).errors == [
+        "contract: unsupported classification 'unknown'"
+    ]
+
+
 def test_validate_conflicts_cli_is_silent_for_a_complete_required_overlap(tmp_path):
     inventory, manifest, ledger = _write_conflict_inputs(
         tmp_path,
