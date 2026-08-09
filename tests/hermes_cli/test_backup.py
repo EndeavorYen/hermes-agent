@@ -3,6 +3,8 @@
 import json
 import os
 import sqlite3
+import stat
+import warnings
 import zipfile
 from argparse import Namespace
 from pathlib import Path
@@ -387,6 +389,242 @@ class TestImport:
             "model:\n  provider: openrouter\n"
         )
         assert not (hermes_home / prefix).exists()
+
+
+class TestImportArchiveValidation:
+    @staticmethod
+    def _snapshot_tree(root: Path) -> list[tuple[str, str, bytes | str | None]]:
+        snapshot = []
+        for path in sorted(root.rglob("*")):
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                snapshot.append((relative, "symlink", os.readlink(path)))
+            elif path.is_file():
+                snapshot.append((relative, "file", path.read_bytes()))
+            else:
+                snapshot.append((relative, "directory", None))
+        return snapshot
+
+    @staticmethod
+    def _write_members(
+        zip_path: Path,
+        members: list[tuple[str, str | bytes, int | None]],
+    ) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                for name, content, file_type in members:
+                    if file_type is None:
+                        zf.writestr(name, content)
+                        continue
+                    info = zipfile.ZipInfo(name)
+                    info.create_system = 3
+                    info.external_attr = (file_type | 0o600) << 16
+                    zf.writestr(info, content)
+
+    def _assert_rejected_without_writes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        members: list[tuple[str, str | bytes, int | None]],
+    ) -> None:
+        zip_path = tmp_path / "archive.zip"
+        self._write_members(zip_path, members)
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot_tree(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(Namespace(zipfile=str(zip_path), force=True))
+
+        assert exc_info.value.code == 1
+        assert self._snapshot_tree(tmp_path) == before
+
+    @pytest.mark.parametrize(
+        "members",
+        [
+            [("wrapper/../config.yaml", "model: {}\n", None)],
+            [("C:/config.yaml", "model: {}\n", None)],
+            [(r"C:\config.yaml", "model: {}\n", None)],
+            [(r"\\server\share\config.yaml", "model: {}\n", None)],
+            [("/config.yaml", "model: {}\n", None)],
+            [("./config.yaml", "model: {}\n", None)],
+            [("wrapper//config.yaml", "model: {}\n", None)],
+        ],
+        ids=[
+            "dotdot",
+            "windows-drive-posix",
+            "windows-drive-backslash",
+            "unc",
+            "leading-slash",
+            "dot-segment",
+            "empty-segment",
+        ],
+    )
+    def test_rejects_noncanonical_member_names_without_writes(
+        self, tmp_path, monkeypatch, members
+    ):
+        self._assert_rejected_without_writes(tmp_path, monkeypatch, members)
+
+    def test_rejects_nul_member_name_without_writes(self, tmp_path, monkeypatch):
+        zip_path = tmp_path / "archive.zip"
+        self._write_members(
+            zip_path,
+            [("wrapper/xconfig.yaml", "model: {}\n", None)],
+        )
+        safe_name = b"wrapper/xconfig.yaml"
+        unsafe_name = b"wrapper/\0config.yaml"
+        archive = zip_path.read_bytes()
+        assert archive.count(safe_name) == 2
+        zip_path.write_bytes(archive.replace(safe_name, unsafe_name))
+
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot_tree(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot_tree(tmp_path) == before
+
+    @pytest.mark.parametrize(
+        "members",
+        [
+            [
+                ("wrapper/config.yaml", "first\n", None),
+                ("wrapper/config.yaml", "second\n", None),
+            ],
+            [
+                ("wrapper/config.yaml", "first\n", None),
+                ("wrapper/./config.yaml", "second\n", None),
+            ],
+            [
+                ("wrapper/config.yaml", "first\n", None),
+                ("wrapper/CONFIG.YAML", "second\n", None),
+            ],
+            [
+                ("wrapper/config.yaml", "model: {}\n", None),
+                ("wrapper/caf\N{LATIN SMALL LETTER E WITH ACUTE}.txt", "one\n", None),
+                ("wrapper/cafe\N{COMBINING ACUTE ACCENT}.txt", "two\n", None),
+            ],
+        ],
+        ids=["duplicate-header", "post-strip-dot", "casefold", "unicode"],
+    )
+    def test_rejects_duplicate_or_colliding_destinations_without_writes(
+        self, tmp_path, monkeypatch, members
+    ):
+        self._assert_rejected_without_writes(tmp_path, monkeypatch, members)
+
+    @pytest.mark.parametrize(
+        "members",
+        [
+            [("wrapper/config.yaml", "target", stat.S_IFLNK)],
+            [
+                ("config.yaml", "model: {}\n", None),
+                ("skills/link", "target", stat.S_IFLNK),
+            ],
+            [
+                ("config.yaml", "model: {}\n", None),
+                ("state-device", b"", stat.S_IFCHR),
+            ],
+        ],
+        ids=["symlink-marker", "symlink-entry", "special-device"],
+    )
+    def test_rejects_non_regular_members_without_writes(
+        self, tmp_path, monkeypatch, members
+    ):
+        self._assert_rejected_without_writes(tmp_path, monkeypatch, members)
+
+    @pytest.mark.parametrize(
+        "members",
+        [
+            [("profiles/coder/config.yaml", "model: {}\n", None)],
+            [("wrapper/nested/config.yaml", "model: {}\n", None)],
+            [
+                ("one/config.yaml", "model: {}\n", None),
+                ("two/state.db", b"SQLite format 3\0", None),
+            ],
+            [],
+            [
+                ("wrapper/", "", stat.S_IFDIR),
+                ("wrapper/skills/", "", stat.S_IFDIR),
+            ],
+            [("config.yaml/", "", stat.S_IFDIR)],
+        ],
+        ids=[
+            "profile-only",
+            "nested-marker",
+            "mixed-roots",
+            "empty",
+            "directory-only",
+            "directory-marker",
+        ],
+    )
+    def test_rejects_invalid_layouts_without_writes(
+        self, tmp_path, monkeypatch, members
+    ):
+        self._assert_rejected_without_writes(tmp_path, monkeypatch, members)
+
+    def test_rejects_existing_parent_symlink_before_any_write(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        self._write_members(
+            zip_path,
+            [
+                ("config.yaml", "model: safe\n", None),
+                ("skills/example/SKILL.md", "# Example\n", None),
+            ],
+        )
+        hermes_home = tmp_path / "destination"
+        outside = tmp_path / "outside"
+        hermes_home.mkdir()
+        outside.mkdir()
+        (hermes_home / "skills").symlink_to(outside, target_is_directory=True)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot_tree(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot_tree(tmp_path) == before
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["", ".hermes/", "hermes/", "20260809-110451-pre-v2026.8.3/"],
+        ids=["root", "dot-hermes", "hermes", "task1-wrapper"],
+    )
+    def test_accepts_supported_backup_layouts(self, tmp_path, monkeypatch, prefix):
+        zip_path = tmp_path / "archive.zip"
+        self._write_members(
+            zip_path,
+            [
+                (f"{prefix}config.yaml", "model: safe\n", None),
+                (f"{prefix}skills/example/SKILL.md", "# Example\n", None),
+            ],
+        )
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        from hermes_cli.backup import _detect_prefix, _validate_backup_zip, run_import
+
+        with zipfile.ZipFile(zip_path) as zf:
+            assert _validate_backup_zip(zf) == (True, "")
+            assert _detect_prefix(zf) == prefix
+
+        run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert (hermes_home / "config.yaml").read_text() == "model: safe\n"
+        assert (hermes_home / "skills" / "example" / "SKILL.md").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1280,5 +1518,3 @@ class TestMemoryProviderExternalPaths:
         assert (restored.stat().st_mode & 0o777) == 0o600
         # External state did NOT leak into HERMES_HOME.
         assert not (hermes_home / "_external").exists()
-
-

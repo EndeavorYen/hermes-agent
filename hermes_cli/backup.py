@@ -13,10 +13,13 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
+import unicodedata
 import zipfile
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -684,69 +687,223 @@ def run_backup(args) -> None:
 # Import
 # ---------------------------------------------------------------------------
 
-def _validate_backup_zip(zf: zipfile.ZipFile) -> tuple[bool, str]:
-    """Check that a zip looks like a Hermes backup.
+_BACKUP_MARKERS = {"config.yaml", ".env", "state.db"}
 
-    Returns (ok, reason).
-    """
-    names = zf.namelist()
-    if not names:
-        return False, "zip archive is empty"
 
-    # Look for telltale files that a hermes home would have
-    markers = {"config.yaml", ".env", "state.db"}
-    found = set()
-    for n in names:
-        # Could be at the root or one level deep (if someone zipped the directory)
-        basename = Path(n).name
-        if basename in markers:
-            found.add(basename)
+class _BackupValidationError(ValueError):
+    """Raised before import when a ZIP cannot map safely to one Hermes home."""
 
-    if not found:
-        return False, (
-            "zip does not appear to be a Hermes backup "
-            "(no config.yaml, .env, or state databases found)"
+
+@dataclass(frozen=True)
+class _CanonicalZipMember:
+    info: zipfile.ZipInfo
+    parts: tuple[str, ...]
+    is_directory: bool
+
+
+@dataclass(frozen=True)
+class _ImportZipMember:
+    info: zipfile.ZipInfo
+    destination_parts: tuple[str, ...]
+    external: bool
+
+
+@dataclass(frozen=True)
+class _ValidatedBackupZip:
+    prefix: str
+    files: tuple[_ImportZipMember, ...]
+
+
+def _canonical_zip_member(info: zipfile.ZipInfo) -> _CanonicalZipMember:
+    """Return one un-normalized, canonical POSIX member or reject it."""
+    raw_name = info.orig_filename
+    if "\0" in raw_name or raw_name != info.filename:
+        raise _BackupValidationError("archive contains an invalid NUL member name")
+    if "\\" in raw_name:
+        raise _BackupValidationError("archive member names must use POSIX separators")
+    if raw_name.startswith("/"):
+        raise _BackupValidationError("archive contains an absolute member path")
+    if (
+        len(raw_name) >= 2
+        and raw_name[0].isascii()
+        and raw_name[0].isalpha()
+        and raw_name[1] == ":"
+    ):
+        raise _BackupValidationError("archive contains a Windows drive path")
+
+    is_directory = raw_name.endswith("/")
+    path_text = raw_name[:-1] if is_directory else raw_name
+    parts = tuple(path_text.split("/"))
+    if not path_text or any(part in {"", ".", ".."} for part in parts):
+        raise _BackupValidationError("archive member path is not canonical POSIX")
+    canonical_name = "/".join(parts) + ("/" if is_directory else "")
+    if canonical_name != raw_name:
+        raise _BackupValidationError("archive member path is not canonical POSIX")
+
+    unix_mode = (info.external_attr >> 16) & 0xFFFF
+    file_type = stat.S_IFMT(unix_mode)
+    if is_directory:
+        if file_type not in {0, stat.S_IFDIR}:
+            raise _BackupValidationError("archive directory has an unsafe file type")
+    elif file_type not in {0, stat.S_IFREG}:
+        # ZIP has no portable hard-link member type. Link/special encodings use
+        # non-regular Unix type bits and are rejected here; copied hard-linked
+        # source files arrive as ordinary regular payloads.
+        raise _BackupValidationError("archive contains a link or special member")
+
+    return _CanonicalZipMember(info, parts, is_directory)
+
+
+def _filesystem_component_key(component: str) -> str:
+    """Approximate the collision behavior of common case-insensitive macOS FSes."""
+    return unicodedata.normalize("NFC", component.casefold())
+
+
+def _validated_backup_zip(zf: zipfile.ZipFile) -> _ValidatedBackupZip:
+    """Build the sole canonical archive-to-destination map used by import."""
+    infos = zf.infolist()
+    if not infos:
+        raise _BackupValidationError("zip archive is empty")
+
+    members: list[_CanonicalZipMember] = []
+    raw_names: set[str] = set()
+    for info in infos:
+        raw_name = info.orig_filename
+        if raw_name in raw_names:
+            raise _BackupValidationError("archive contains duplicate member names")
+        raw_names.add(raw_name)
+        members.append(_canonical_zip_member(info))
+
+    regular_files = [member for member in members if not member.is_directory]
+    if not regular_files:
+        raise _BackupValidationError("zip archive contains no regular files")
+
+    has_root_marker = any(
+        len(member.parts) == 1 and member.parts[0] in _BACKUP_MARKERS
+        for member in regular_files
+    )
+    prefix_parts: tuple[str, ...]
+    if has_root_marker:
+        prefix_parts = ()
+    else:
+        first_parts = {member.parts[0] for member in regular_files}
+        if len(first_parts) != 1:
+            raise _BackupValidationError(
+                "zip does not contain one supported Hermes backup layout"
+            )
+        wrapper = next(iter(first_parts))
+        if not any(
+            len(member.parts) == 2
+            and member.parts[0] == wrapper
+            and member.parts[1] in _BACKUP_MARKERS
+            for member in regular_files
+        ):
+            raise _BackupValidationError(
+                "zip does not contain a direct regular Hermes marker"
+            )
+        if any(member.parts[0] != wrapper for member in members):
+            raise _BackupValidationError(
+                "zip wrapper contains unrelated top-level members"
+            )
+        prefix_parts = (wrapper,)
+
+    files: list[_ImportZipMember] = []
+    destination_nodes: dict[
+        tuple[bool, tuple[str, ...]], tuple[tuple[str, ...], str]
+    ] = {}
+    for member in members:
+        relative_parts = member.parts[len(prefix_parts):]
+        if not relative_parts:
+            if member.is_directory:
+                continue
+            raise _BackupValidationError("archive wrapper contains an empty file path")
+
+        external = relative_parts[0] == "_external" and (
+            member.is_directory or len(relative_parts) > 1
         )
+        destination_parts = relative_parts[1:] if external else relative_parts
+        if not destination_parts:
+            if member.is_directory:
+                continue
+            raise _BackupValidationError("archive contains an empty destination path")
 
+        for depth in range(1, len(destination_parts) + 1):
+            spelling = destination_parts[:depth]
+            normalized = tuple(
+                _filesystem_component_key(part) for part in spelling
+            )
+            node_key = (external, normalized)
+            node_kind = (
+                "file"
+                if depth == len(destination_parts) and not member.is_directory
+                else "directory"
+            )
+            existing = destination_nodes.get(node_key)
+            if existing is not None:
+                existing_spelling, existing_kind = existing
+                if existing_spelling != spelling or existing_kind != node_kind:
+                    raise _BackupValidationError(
+                        "archive members collide on the destination filesystem"
+                    )
+            else:
+                destination_nodes[node_key] = (spelling, node_kind)
+
+        if not member.is_directory:
+            files.append(_ImportZipMember(member.info, destination_parts, external))
+
+    prefix = f"{prefix_parts[0]}/" if prefix_parts else ""
+    return _ValidatedBackupZip(prefix, tuple(files))
+
+
+def _validate_backup_zip(zf: zipfile.ZipFile) -> tuple[bool, str]:
+    """Check that a ZIP has one safe, supported Hermes backup layout."""
+    try:
+        _validated_backup_zip(zf)
+    except _BackupValidationError as exc:
+        return False, str(exc)
     return True, ""
 
 
 def _detect_prefix(zf: zipfile.ZipFile) -> str:
-    """Detect if the zip has a common directory prefix wrapping all entries.
-
-    Some tools zip as `.hermes/config.yaml` instead of `config.yaml`, while
-    quick-snapshot tooling can use a timestamped directory name.  Strip a
-    directory only when every file is below it and a Hermes marker is directly
-    at that directory's root; a shared application directory such as
-    ``profiles/`` is not itself a wrapped Hermes home.
-    Returns the prefix to strip (empty string if none).
-    """
-    names = [n for n in zf.namelist() if not n.endswith("/")]
-    if not names:
+    """Return the safe wrapper selected by canonical backup validation."""
+    try:
+        return _validated_backup_zip(zf).prefix
+    except _BackupValidationError:
         return ""
 
-    parts_list = [Path(n).parts for n in names]
-    if any(len(parts) < 2 for parts in parts_list):
-        return ""
 
-    first_parts = {parts[0] for parts in parts_list}
-    if len(first_parts) != 1:
-        return ""
+def _checked_import_target(base: Path, parts: tuple[str, ...]) -> Path:
+    """Map validated components below a real base without following symlinks."""
+    if base.is_symlink() or (base.exists() and not base.is_dir()):
+        raise _BackupValidationError("import destination root is not a real directory")
 
-    prefix = next(iter(first_parts))
-    if (
-        prefix in {"", ".", ".."}
-        or Path(prefix).is_absolute()
-        or any(".." in parts for parts in parts_list)
-    ):
-        return ""
+    try:
+        resolved_base = base.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise _BackupValidationError("import destination root cannot be resolved") from exc
 
-    markers = {"config.yaml", ".env", "state.db"}
-    root_files = {parts[1] for parts in parts_list if len(parts) == 2}
-    if root_files & markers:
-        return prefix + "/"
+    current = base
+    for part in parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise _BackupValidationError(
+                "import destination contains an existing parent symlink"
+            )
+        if current.exists() and not current.is_dir():
+            raise _BackupValidationError(
+                "import destination parent is not a directory"
+            )
 
-    return ""
+    target = base.joinpath(*parts)
+    if target.is_symlink():
+        raise _BackupValidationError("import destination file is a symlink")
+    if target.exists() and not target.is_file():
+        raise _BackupValidationError("import destination file is not regular")
+    try:
+        target.resolve(strict=False).relative_to(resolved_base)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _BackupValidationError("import destination escapes its root") from exc
+    return target
 
 
 def run_import(args) -> None:
@@ -764,15 +921,29 @@ def run_import(args) -> None:
     hermes_root = get_default_hermes_root()
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        # Validate
-        ok, reason = _validate_backup_zip(zf)
-        if not ok:
-            print(f"Error: {reason}")
+        try:
+            validated = _validated_backup_zip(zf)
+        except _BackupValidationError as exc:
+            print(f"Error: {exc}")
             sys.exit(1)
 
-        prefix = _detect_prefix(zf)
-        members = [n for n in zf.namelist() if not n.endswith("/")]
+        prefix = validated.prefix
+        members = validated.files
         file_count = len(members)
+        home_dir = Path.home().resolve()
+
+        # Validate every destination before prompting, creating a directory, or
+        # writing a byte. The same validated component tuples are rechecked at
+        # the point of use below; extraction never parses ZIP names again.
+        try:
+            for member in members:
+                if member.destination_parts[-1] in _IMPORT_SKIP_NAMES:
+                    continue
+                base = home_dir if member.external else hermes_root
+                _checked_import_target(base, member.destination_parts)
+        except _BackupValidationError as exc:
+            print(f"Error: {exc}")
+            sys.exit(1)
 
         print(f"Backup contains {file_count} files")
         print(f"Target: {display_hermes_home()}")
@@ -806,50 +977,10 @@ def run_import(args) -> None:
         restored = 0
         restored_external = 0
         skipped_runtime: list[str] = []
-        home_dir = Path.home().resolve()
         t0 = time.monotonic()
 
         for member in members:
-            # External memory-provider state captured under the reserved
-            # ``_external/`` arc prefix restores to its original home-relative
-            # location (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
-            if member.startswith(_EXTERNAL_PREFIX):
-                ext_rel = member[len(_EXTERNAL_PREFIX):]
-                if not ext_rel:
-                    continue
-                target = home_dir / ext_rel
-                # Security: the resolved target must stay under the home dir.
-                try:
-                    target.resolve().relative_to(home_dir)
-                except ValueError:
-                    errors.append(f"  {member}: path traversal blocked")
-                    continue
-                try:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(member) as src, open(target, "wb") as dst:
-                        dst.write(src.read())
-                    # External provider configs commonly hold credentials.
-                    if target.suffix in {".json", ".env", ".conf"} or target.name in _SECRET_FILE_NAMES:
-                        try:
-                            os.chmod(target, 0o600)
-                        except OSError:
-                            pass
-                    restored += 1
-                    restored_external += 1
-                except (PermissionError, OSError) as exc:
-                    errors.append(f"  {member}: {exc}")
-                if restored % 500 == 0:
-                    print(f"  {restored}/{file_count} files ...")
-                continue
-
-            # Strip prefix if detected
-            if prefix and member.startswith(prefix):
-                rel = member[len(prefix):]
-            else:
-                rel = member
-
-            if not rel:
-                continue
+            rel = "/".join(member.destination_parts)
 
             # Never overwrite volatile gateway/process runtime state. These are
             # namespaced to the machine/container the backup was taken on;
@@ -857,22 +988,42 @@ def run_import(args) -> None:
             # reconciler on the target and disconnects hosted instances from the
             # Nous portal. Matched by basename so both the root profile and
             # named profiles (profiles/<name>/gateway_state.json) are covered.
-            if Path(rel).name in _IMPORT_SKIP_NAMES:
+            if member.destination_parts[-1] in _IMPORT_SKIP_NAMES:
                 skipped_runtime.append(rel)
                 continue
 
-            target = hermes_root / rel
-
-            # Security: reject absolute paths and traversals
+            base = home_dir if member.external else hermes_root
             try:
-                target.resolve().relative_to(hermes_root.resolve())
-            except ValueError:
-                errors.append(f"  {rel}: path traversal blocked")
+                target = _checked_import_target(base, member.destination_parts)
+            except _BackupValidationError as exc:
+                errors.append(f"  {rel}: {exc}")
+                continue
+
+            if member.external:
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member.info) as src, open(target, "wb") as dst:
+                        dst.write(src.read())
+                    # External provider configs commonly hold credentials.
+                    if (
+                        target.suffix in {".json", ".env", ".conf"}
+                        or target.name in _SECRET_FILE_NAMES
+                    ):
+                        try:
+                            os.chmod(target, 0o600)
+                        except OSError:
+                            pass
+                    restored += 1
+                    restored_external += 1
+                except (PermissionError, OSError) as exc:
+                    errors.append(f"  {rel}: {exc}")
+                if restored % 500 == 0:
+                    print(f"  {restored}/{file_count} files ...")
                 continue
 
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member) as src, open(target, "wb") as dst:
+                with zf.open(member.info) as src, open(target, "wb") as dst:
                     dst.write(src.read())
                 if target.name in _SECRET_FILE_NAMES:
                     os.chmod(target, 0o600)
