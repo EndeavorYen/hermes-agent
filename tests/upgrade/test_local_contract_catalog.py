@@ -57,12 +57,12 @@ CATALOG = {
         "status": "present",
     },
     "external-turn-control": {
-        "test_path": "tests/agent/test_external_turn_control_actions.py",
-        "status": "planned",
+        "test_path": "tests/agent/test_turn_control_contract.py",
+        "status": "present",
     },
     "visual-agent-mode": {
-        "test_path": "tests/visual/test_agent_mode_handoff.py",
-        "status": "planned",
+        "test_path": "tests/visual/test_contract.py",
+        "status": "present",
     },
     "raphael-control": {
         "test_path": "tests/tools/test_image_generation_plugin_dispatch.py",
@@ -73,16 +73,16 @@ CATALOG = {
         "status": "present",
     },
     "visual-learning-audit": {
-        "test_path": "tests/visual/test_promotion_policy.py",
-        "status": "planned",
+        "test_path": "tests/scripts/test_visual_scheduled_self_validation.py",
+        "status": "present",
     },
     "story-video": {
-        "test_path": "tests/plugins/story_video/test_production_runner.py",
-        "status": "planned",
+        "test_path": "tests/plugins/story_video/test_visual_tool_contract.py",
+        "status": "present",
     },
     "toonflow-control": {
-        "test_path": "tests/plugins/toonflow_control/test_tools.py",
-        "status": "planned",
+        "test_path": "tests/plugins/toonflow_control/test_plugin.py",
+        "status": "present",
     },
 }
 
@@ -109,13 +109,7 @@ EXPECTED_CONTRACT_IDS = {
     "toonflow-control",
 }
 
-PLANNED_LOCAL_CONTRACTS = {
-    "external-turn-control",
-    "visual-agent-mode",
-    "visual-learning-audit",
-    "story-video",
-    "toonflow-control",
-}
+PLANNED_LOCAL_CONTRACTS: set[str] = set()
 
 
 @pytest.mark.parametrize("contract_id", sorted(CATALOG))
@@ -145,10 +139,10 @@ def test_slack_visual_reference_contract_is_present_after_task8_proof():
     }
 
 
-def test_external_turn_control_stays_planned_for_directive_enforcement():
+def test_external_turn_control_is_present_after_generic_action_proof():
     assert CATALOG["external-turn-control"] == {
-        "test_path": "tests/agent/test_external_turn_control_actions.py",
-        "status": "planned",
+        "test_path": "tests/agent/test_turn_control_contract.py",
+        "status": "present",
     }
 
 

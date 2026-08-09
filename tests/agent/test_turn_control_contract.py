@@ -208,3 +208,34 @@ def test_conversation_loop_forwards_absent_turn_control_as_none(monkeypatch):
     captured = _capture_loop_finalizer(monkeypatch, None)
 
     assert captured["turn_control"] is None
+
+def test_external_action_contract_preserves_only_generic_control_fields() -> None:
+    from agent.turn_control import resolve_external_action
+
+    action = resolve_external_action(
+        {
+            "action": "redirect",
+            "goal": "deliver selected artifact",
+            "evidence": {"selection": "current"},
+            "route": {"owner": "external-engine"},
+            "review": {"required": True},
+            "bounded_correction": {"remaining": 1},
+            "private_engine_state": "must-not-cross-boundary",
+        }
+    )
+
+    assert action == {
+        "action": "redirect",
+        "goal": "deliver selected artifact",
+        "evidence": {"selection": "current"},
+        "route": {"owner": "external-engine"},
+        "review": {"required": True},
+        "bounded_correction": {"remaining": 1},
+    }
+
+
+def test_external_action_contract_fails_closed_for_unknown_action() -> None:
+    from agent.turn_control import resolve_external_action
+
+    assert resolve_external_action({"action": "execute"}) is None
+
