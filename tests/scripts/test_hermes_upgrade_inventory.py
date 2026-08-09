@@ -312,7 +312,7 @@ def test_core_port_rejects_evidence_result_for_another_path(tmp_path):
     ).errors == ["core: upstream search result path does not match retained paths"]
 
 
-def test_core_port_rejects_valid_result_ref_not_in_target_search_set(tmp_path):
+def test_core_port_rejects_searched_ref_not_resolving_target_sha(tmp_path):
     repo, sha = _repo_with_evidence(tmp_path)
     subprocess.run(
         ["git", "-C", str(repo), "checkout", "-b", "local-result"],
@@ -337,7 +337,7 @@ def test_core_port_rejects_valid_result_ref_not_in_target_search_set(tmp_path):
                 "base_sha": sha,
                 "target_sha": sha,
                 "query": "turn control",
-                "searched_refs": [sha],
+                "searched_refs": ["local-result"],
                 "results": [{"ref": "local-result", "path": "agent/target.py"}],
             }
         )
@@ -370,7 +370,7 @@ def test_core_port_rejects_valid_result_ref_not_in_target_search_set(tmp_path):
         base_sha=sha,
         target_sha=sha,
     ).errors == [
-        "core: upstream search result ref 'local-result' is not in searched_refs"
+        "core: upstream search evidence ref 'local-result' does not resolve target_sha"
     ]
 
 
