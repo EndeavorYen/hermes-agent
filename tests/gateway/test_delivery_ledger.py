@@ -122,6 +122,14 @@ class TestSweep:
         # process must not double-claim.
         assert dl.sweep_recoverable() == []
 
+    def test_delivered_media_is_not_claimed_after_restart_replay(self):
+        """A committed upload is terminal even when the prior owner is gone."""
+        _record()
+        dl.mark_delivered("ob-1")
+        _orphan("ob-1")
+
+        assert dl.sweep_recoverable() == []
+
 
 class TestPrune:
     def test_old_delivered_rows_pruned(self):
@@ -296,4 +304,3 @@ class TestUnconnectedPlatformKeepsItsBudget:
             "the obligation was abandoned without a single send being attempted"
         )
         assert _row("ob-1")["attempts"] == 0
-

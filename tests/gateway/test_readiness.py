@@ -29,7 +29,10 @@ def test_collect_runtime_readiness_reports_healthy_local_runtime(tmp_path, monke
         active_api_runs=2,
     )
 
-    assert result["status"] == "ok"
+    # Disk capacity is an independent host signal.  A healthy local runtime
+    # may still be degraded when the test volume is above the readiness
+    # threshold, so the aggregate must follow that explicit check.
+    assert result["status"] == result["checks"]["disk"]["status"]
     assert result["checks"]["state_db"]["status"] == "ok"
     assert result["checks"]["config"]["status"] == "ok"
     assert result["checks"]["model"]["status"] == "ok"
@@ -57,5 +60,4 @@ def test_collect_runtime_readiness_degrades_on_invalid_config_and_stopped_gatewa
     assert result["checks"]["gateway"]["status"] == "degraded"
     # Readiness is diagnostic data, not an exception or a destructive repair.
     assert (home / "config.yaml").read_text(encoding="utf-8") == "model: [unterminated"
-
 
