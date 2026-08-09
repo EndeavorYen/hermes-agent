@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 from scripts.hermes_upgrade_acceptance import (
     compare_baseline,
@@ -8,6 +11,36 @@ from scripts.hermes_upgrade_acceptance import (
     validate_copied_home,
     validate_pristine,
 )
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DIRECT_ACCEPTANCE_SCRIPT = REPO_ROOT / "scripts" / "hermes_upgrade_acceptance.py"
+
+
+def _markdown_baseline(*, include_candidate_rule=True, wrap_candidate_rule=False):
+    candidate_rule = (
+        "## Candidate comparison rule\n\n"
+        "A candidate must preserve the same normalized fingerprint"
+        + (" and\nclassification; " if wrap_candidate_rule else " and classification; ")
+        + "any new node ID is a regression.\n"
+        if include_candidate_rule
+        else ""
+    )
+    return (
+        "# Pristine v0.20.0 macOS baseline\n\n"
+        "Exact tag `3c27eb6234bf91b8ceee9e9071591b31e9b148cb`.\n\n"
+        "## Environment and command\n\n"
+        "- Platform: macOS test host.\n"
+        "- Install command: `uv sync --extra dev --frozen`.\n"
+        "- Full-suite command: `scripts/run_tests.sh -j 8`.\n\n"
+        "## Totals\n\n"
+        "The run covered 1 test files, 1 passed tests, and 1 failed tests. "
+        "The 1 rows below reproduced.\n\n"
+        "| Reproducible test | Normalized assertion fingerprint | Classification |\n"
+        "| --- | --- | --- |\n"
+        "| `tests/example.py::test_contract` | expected literal mismatch | provider contract |\n\n"
+        f"{candidate_rule}"
+    )
 
 
 def _evidence(path, *, sha="candidate", failures=None, exit_code=0):
@@ -193,3 +226,71 @@ def test_parse_test_log_cli_normalizes_missing_input(tmp_path, capsys):
 
     assert exit_code == 1
     assert capsys.readouterr().out == "parse-test-log: malformed input\n"
+
+
+def test_direct_script_validates_conforming_markdown_pristine_baseline(tmp_path):
+    baseline = tmp_path / "pristine.md"
+    baseline.write_text(_markdown_baseline())
+
+    completed = subprocess.run(
+        [sys.executable, str(DIRECT_ACCEPTANCE_SCRIPT), "validate-pristine", str(baseline)],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == ""
+    assert completed.stderr == ""
+
+
+def test_direct_script_rejects_incomplete_markdown_pristine_baseline(tmp_path):
+    baseline = tmp_path / "pristine.md"
+    baseline.write_text(_markdown_baseline(include_candidate_rule=False))
+
+    completed = subprocess.run(
+        [sys.executable, str(DIRECT_ACCEPTANCE_SCRIPT), "validate-pristine", str(baseline)],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 1
+    assert completed.stdout == "pristine: markdown missing candidate comparison rule\n"
+    assert completed.stderr == ""
+
+
+def test_direct_script_rejects_malformed_markdown_pristine_baseline(tmp_path):
+    baseline = tmp_path / "pristine.md"
+    baseline.write_text("# Incomplete baseline\n")
+
+    completed = subprocess.run(
+        [sys.executable, str(DIRECT_ACCEPTANCE_SCRIPT), "validate-pristine", str(baseline)],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 1
+    assert completed.stdout == "pristine: markdown missing exact-tag SHA\n"
+    assert completed.stderr == ""
+
+
+def test_direct_script_accepts_wrapped_candidate_comparison_rule(tmp_path):
+    baseline = tmp_path / "pristine.md"
+    baseline.write_text(_markdown_baseline(wrap_candidate_rule=True))
+
+    completed = subprocess.run(
+        [sys.executable, str(DIRECT_ACCEPTANCE_SCRIPT), "validate-pristine", str(baseline)],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    assert completed.stdout == ""
+    assert completed.stderr == ""

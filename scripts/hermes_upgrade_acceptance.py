@@ -6,9 +6,15 @@ import argparse
 import json
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
+
+if __package__ in {None, ""}:
+    _REPO_ROOT = Path(__file__).resolve().parents[1]
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.hermes_upgrade_inventory import parse_markdown_table
 
@@ -16,6 +22,14 @@ from scripts.hermes_upgrade_inventory import parse_markdown_table
 @dataclass(frozen=True)
 class ValidationResult:
     errors: list[str]
+
+
+PRISTINE_V020_SHA = "3c27eb6234bf91b8ceee9e9071591b31e9b148cb"
+PRISTINE_TABLE_COLUMNS = (
+    "Reproducible test",
+    "Normalized assertion fingerprint",
+    "Classification",
+)
 
 
 def _load_evidence(path: Path, label: str) -> tuple[dict[str, Any] | None, ValidationResult]:
@@ -59,7 +73,55 @@ def list_failures(path: Path) -> tuple[list[str], ValidationResult]:
     return (data or {}).get("failures", []), result
 
 
+def _validate_pristine_markdown(path: Path) -> ValidationResult:
+    if not path.is_file():
+        return ValidationResult(["pristine: evidence does not exist"])
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return ValidationResult(["pristine: malformed markdown"])
+    if PRISTINE_V020_SHA not in text:
+        return ValidationResult(["pristine: markdown missing exact-tag SHA"])
+    if not re.search(r"(?m)^- Platform:\s*\S", text):
+        return ValidationResult(["pristine: markdown missing platform provenance"])
+    if not re.search(r"(?m)^- Install command: `[^`]+`", text):
+        return ValidationResult(["pristine: markdown missing install command"])
+    if not re.search(r"(?m)^- Full-suite command: `[^`]+`", text):
+        return ValidationResult(["pristine: markdown missing full-suite command"])
+    totals = re.search(
+        r"(\d[\d,]*) test files,\s*(\d[\d,]*) passed tests,\s*and\s*(\d[\d,]*) failed tests",
+        text,
+    )
+    if not totals:
+        return ValidationResult(["pristine: markdown missing suite totals"])
+    headers, rows = parse_markdown_table(path)
+    if tuple(headers) != PRISTINE_TABLE_COLUMNS or not rows:
+        return ValidationResult(["pristine: markdown missing reproducible failure rows"])
+    failed_count = int(totals.group(3).replace(",", ""))
+    reproduced = re.search(r"The (\d[\d,]*) rows below reproduced", text)
+    if not reproduced or int(reproduced.group(1).replace(",", "")) != len(rows):
+        return ValidationResult(["pristine: markdown has inconsistent reproducible totals"])
+    if failed_count != len(rows):
+        return ValidationResult(["pristine: markdown failure total does not match reproducible rows"])
+    for row in rows:
+        nodeid = row["Reproducible test"]
+        if not nodeid.startswith("`tests/") or "::" not in nodeid or not nodeid.endswith("`"):
+            return ValidationResult(["pristine: markdown has malformed reproducible node ID"])
+        if not row["Normalized assertion fingerprint"]:
+            return ValidationResult(["pristine: markdown has missing failure fingerprint"])
+        if not row["Classification"]:
+            return ValidationResult(["pristine: markdown has missing failure classification"])
+    normalized = re.sub(r"\s+", " ", text.lower())
+    if "## candidate comparison rule" not in normalized:
+        return ValidationResult(["pristine: markdown missing candidate comparison rule"])
+    if "same normalized fingerprint and classification" not in normalized or "new node id" not in normalized:
+        return ValidationResult(["pristine: markdown has incomplete candidate comparison rule"])
+    return ValidationResult([])
+
+
 def validate_pristine(path: Path, candidate_sha: str | None = None) -> ValidationResult:
+    if path.suffix.lower() in {".md", ".markdown"}:
+        return _validate_pristine_markdown(path)
     data, result = _load_evidence(path, "pristine")
     errors = list(result.errors)
     if data and candidate_sha and data.get("candidate_sha") != candidate_sha:
