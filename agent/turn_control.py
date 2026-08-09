@@ -41,13 +41,31 @@ def apply_external_action(envelope: Mapping[str, Any] | None) -> dict[str, Any] 
     action = resolve_external_action(envelope)
     if action is None:
         return None
+    requested_action = str(action["action"])
     correction = action.get("bounded_correction")
     remaining = correction.get("remaining") if isinstance(correction, Mapping) else None
-    if action["action"] == "redirect" and isinstance(remaining, int) and remaining <= 0:
-        return {"status": "budget_exhausted", "completed": False, "action": "unavailable"}
-    if action["action"] in {"redirect", "unavailable"}:
-        return {"status": str(action["action"]), "completed": False, "action": action["action"]}
-    return {"status": str(action["action"]), "completed": True, "action": action["action"]}
+    if requested_action == "redirect":
+        # A redirect is a bounded request for another correction turn.  Do
+        # not mutate the opaque Task 7 envelope; report the consumed value in
+        # public finalizer metadata so callers can persist or route it.
+        if not isinstance(remaining, int) or isinstance(remaining, bool) or remaining <= 0:
+            return {
+                "status": "budget_exhausted",
+                "completed": False,
+                "action": requested_action,
+                "correction_remaining": 0,
+                "correction_consumed": False,
+            }
+        return {
+            "status": requested_action,
+            "completed": False,
+            "action": requested_action,
+            "correction_remaining": remaining - 1,
+            "correction_consumed": True,
+        }
+    if requested_action == "unavailable":
+        return {"status": requested_action, "completed": False, "action": requested_action}
+    return {"status": requested_action, "completed": True, "action": requested_action}
 
 
 __all__ = ["apply_external_action", "resolve_external_action", "resolve_turn_origin"]

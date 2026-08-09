@@ -543,6 +543,9 @@ def finalize_turn(
     _response_transformed = False
     turn_control_status = "not_applicable"
     turn_control_completed = True
+    turn_control_action = None
+    turn_control_correction_remaining = None
+    turn_control_correction_consumed = None
 
     # Plugin hook: transform_llm_output
     # Fired once per turn after the tool-calling loop completes.
@@ -616,6 +619,9 @@ def finalize_turn(
         if action_effect is not None:
             turn_control_status = str(action_effect["status"])
             turn_control_completed = bool(action_effect["completed"])
+            turn_control_action = str(action_effect["action"])
+            turn_control_correction_remaining = action_effect.get("correction_remaining")
+            turn_control_correction_consumed = action_effect.get("correction_consumed")
             if not turn_control_completed:
                 completed = False
 
@@ -695,6 +701,17 @@ def finalize_turn(
         "turn_control_finalization": {
             "status": turn_control_status,
             "completed": turn_control_completed,
+            **({"action": turn_control_action} if turn_control_action is not None else {}),
+            **(
+                {"correction_remaining": turn_control_correction_remaining}
+                if turn_control_correction_remaining is not None
+                else {}
+            ),
+            **(
+                {"correction_consumed": turn_control_correction_consumed}
+                if turn_control_correction_consumed is not None
+                else {}
+            ),
         },
         # Requested service tier (from request_overrides.extra_body), for
         # billing audits by callers like `hermes -z --usage-file`.

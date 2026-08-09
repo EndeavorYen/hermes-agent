@@ -8,7 +8,12 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.request import urlopen
+from typing import Any
+from unittest.mock import patch
+
+
+def _payload(result: str | dict[str, Any]) -> dict[str, Any]:
+    return json.loads(result) if isinstance(result, str) else result
 
 
 def main() -> int:
@@ -18,6 +23,7 @@ def main() -> int:
     args = parser.parse_args()
     if not (args.fake_server and args.no_spend):
         parser.error("this smoke requires --fake-server --no-spend")
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             self.send_response(200)
@@ -27,13 +33,31 @@ def main() -> int:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        with urlopen(f"http://127.0.0.1:{server.server_port}/status", timeout=2) as response:
-            status = json.loads(response.read()) ["status"]
-        from plugins.toonflow_control.monitor import ContinuationStore
-        path = Path(tempfile.mkdtemp(prefix="toonflow-smoke-")) / "state.json"
-        store = ContinuationStore(path)
-        store.record("fake-run", status)
-        print(json.dumps({"success": True, **store.resume("fake-run"), "no_spend": True}))
+        # Exercise the shipped manifest discovery and registry dispatch, not
+        # the plugin's private continuation helpers directly.
+        import hermes_cli.plugins as plugins
+        from tools.registry import registry
+
+        with patch.object(plugins, "_get_enabled_plugins", return_value={"toonflow-control"}):
+            manager = plugins.PluginManager()
+            manager.discover_and_load()
+            path = Path(tempfile.mkdtemp(prefix="toonflow-smoke-")) / "state.json"
+            observed = _payload(registry.dispatch("toonflow_run_status", {
+                "run_id": "fake-run",
+                "state_path": str(path),
+                "monitor_url": f"http://127.0.0.1:{server.server_port}/status",
+                "no_spend": True,
+            }))
+            # The second dispatch creates a fresh continuation store in the
+            # registered handler and therefore proves durable resume semantics.
+            resumed = _payload(registry.dispatch("toonflow_run_status", {
+                "run_id": "fake-run", "state_path": str(path), "no_spend": True,
+            }))
+        print(json.dumps({
+            **resumed,
+            "plugin_discovered": manager._plugins["toonflow-control"].enabled,
+            "resumed_after_restart": resumed == observed,
+        }))
     finally:
         server.shutdown()
     return 0

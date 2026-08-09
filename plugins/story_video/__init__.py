@@ -14,13 +14,39 @@ def request_selected_keyframes(shots: Sequence[Mapping[str, Any]], visual_tool: 
 
 def story_video_control(args: dict[str, Any], **_kw: Any) -> dict[str, Any]:
     """Deterministic plugin contract; media execution stays in visual tools."""
-    shots = [dict(shot) for shot in args.get("shots", [])]
+    raw_shots = args.get("shots", [])
+    if not isinstance(raw_shots, Sequence) or isinstance(raw_shots, (str, bytes)):
+        raw_shots = []
+    shots = [dict(shot) for shot in raw_shots if isinstance(shot, Mapping)]
+    if not shots or any(
+        not isinstance(shot.get("shot_id"), str) or not shot["shot_id"]
+        or not isinstance(shot.get("selected_source"), str) or not shot["selected_source"]
+        for shot in shots
+    ):
+        return {
+            "status": "unavailable",
+            "reason": "selected shot_id and selected_source required",
+            "release_evidence": {"selected_current": False, "delivery": []},
+        }
     visual_tool = args.get("visual_tool")
     if isinstance(visual_tool, str):
         for shot in shots:
             registry.dispatch(visual_tool, {"shot_id": shot["shot_id"], "selected_source": shot["selected_source"]})
     selected = [{"shot_id": shot["shot_id"], "source": shot["selected_source"], "selected_current": True} for shot in shots]
-    return {"plan": {"shots": selected, "narration": args.get("narration", ""), "voice_profile": args.get("voice_profile", ""), "render_mode": args.get("render_mode", "draft")}, "speech_alignment": {"status": "aligned"}, "repair_plan": [], "editorial_qc": {"status": "pass"}, "visual_qc": {"status": "pass"}, "release_evidence": {"selected_current": True, "delivery": selected}}
+    shot_duration = sum(float(shot.get("duration", 0)) for shot in shots)
+    speech_duration = float(args.get("speech_duration", shot_duration))
+    aligned = abs(shot_duration - speech_duration) <= 0.5
+    threshold = float(args.get("quality_threshold", 0.8))
+    editorial_pass = float(args.get("editorial_score", 1)) >= threshold
+    visual_pass = float(args.get("visual_score", 1)) >= threshold
+    if not editorial_pass:
+        repairs = [{"shot_id": shot["shot_id"], "reason": "editorial_qc"} for shot in shots]
+    elif not visual_pass:
+        repairs = [{"shot_id": shot["shot_id"], "reason": "visual_qc"} for shot in shots]
+    else:
+        repairs = []
+    passed = aligned and editorial_pass and visual_pass
+    return {"plan": {"shots": selected, "narration": args.get("narration", ""), "voice_profile": args.get("voice_profile", ""), "render_mode": args.get("render_mode", "draft")}, "speech_alignment": {"status": "aligned" if aligned else "misaligned", "shot_duration": shot_duration, "speech_duration": speech_duration}, "repair_plan": repairs, "editorial_qc": {"status": "pass" if editorial_pass else "fail"}, "visual_qc": {"status": "pass" if visual_pass else "fail"}, "release_evidence": {"selected_current": passed, "delivery": selected if passed else []}}
 
 
 def register(ctx: Any) -> None:

@@ -27,16 +27,30 @@ def _handle_visual_package_generate(args: dict[str, Any], **_kw: Any) -> str:
     image_tool, video_tool = args.get("image_tool"), args.get("video_tool")
     if not isinstance(image_tool, str) or not isinstance(video_tool, str):
         return json.dumps({"status": "unavailable", "reason": "registered image and video tools required"})
-    image = _payload(registry.dispatch(image_tool, {"prompt": args.get("prompt", "")}))
-    delivery = build_visual_package([image], provider_health={"available": True, "tool": image_tool}, aesthetic_review={"score": image.get("score", 0)}, include_video=False)
+    try:
+        candidate_count = max(1, min(int(args.get("candidate_count", 1)), 8))
+    except (TypeError, ValueError):
+        candidate_count = 1
+    stamp = str(args.get("run_stamp") or "")
+    candidates = [_payload(registry.dispatch(image_tool, {"prompt": args.get("prompt", ""), "run_stamp": stamp})) for _ in range(candidate_count)]
+    current = [candidate for candidate in candidates if not stamp or candidate.get("run_stamp") in (None, stamp)]
+    rejected = [candidate for candidate in candidates if candidate not in current]
+    delivery = build_visual_package(current, provider_health={"available": True, "tool": image_tool}, aesthetic_review={"score": max((candidate.get("score", 0) for candidate in current), default=0)}, include_video=False)
+    if delivery["status"] != "selected":
+        return json.dumps({**delivery, "rejected_candidates": rejected})
     selected = delivery["selected"]
     video = _payload(registry.dispatch(video_tool, {"image": selected["artifact"], "width": selected.get("width"), "height": selected.get("height")}))
-    stamp = str(args.get("run_stamp") or "")
     geometry = {key: selected[key] for key in ("width", "height") if key in selected}
     delivery["delivery_manifest"] = [
         {"artifact": selected["artifact"], "selected_current": True, "kind": "image", "geometry": geometry, "run_stamp": stamp},
         {"artifact": video["video"], "source_artifact": selected["artifact"], "selected_current": True, "kind": "video", "geometry": geometry, "run_stamp": stamp},
     ]
+    delivery["rejected_candidates"] = rejected
+    if args.get("promotion_store"):
+        from agent.visual.promotion_store import PromotionStore
+        from pathlib import Path
+
+        delivery["promotion"] = PromotionStore(Path(str(args["promotion_store"]))).promote(dict(args.get("promotion") or {}))
     return json.dumps(delivery)
 
 

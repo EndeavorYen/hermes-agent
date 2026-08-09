@@ -14,3 +14,5 @@ def test_fake_server_no_spend_smoke_reports_continuation_ready() -> None:
     assert payload["status"] == "running"
     assert payload["continuation"] is True
     assert payload["no_spend"] is True
+    assert payload["plugin_discovered"] is True
+    assert payload["resumed_after_restart"] is True

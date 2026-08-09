@@ -8,6 +8,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 EXTERNAL_ENGINE_ROOTS = (
     REPO_ROOT / "agent" / "turn_control.py",
     REPO_ROOT / "agent" / "visual",
+    REPO_ROOT / "tools" / "visual_agent_tool.py",
+    REPO_ROOT / "tools" / "visual_package_tool.py",
     REPO_ROOT / "plugins" / "story_video",
     REPO_ROOT / "plugins" / "toonflow_control",
 )

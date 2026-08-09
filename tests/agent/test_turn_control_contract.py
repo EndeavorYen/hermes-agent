@@ -209,6 +209,35 @@ def test_conversation_loop_forwards_absent_turn_control_as_none(monkeypatch):
 
     assert captured["turn_control"] is None
 
+
+def test_turn_context_envelope_reaches_real_conversation_finalizer(monkeypatch):
+    """The Task 7 carrier affects the real loop result, not only a seam mock."""
+    from agent import conversation_loop
+
+    envelope = {"action": "redirect", "bounded_correction": {"remaining": 1}}
+    context = TurnContext(
+        user_message="request", original_user_message="request",
+        messages=[{"role": "user", "content": "request"}], conversation_history=[],
+        active_system_prompt=None, effective_task_id="task-1", turn_id="turn-1",
+        current_turn_user_idx=0, turn_control=envelope,
+    )
+    agent = _Agent()
+    agent.api_mode = "chat_completions"
+    agent.max_iterations = 0
+    agent.iteration_budget = SimpleNamespace(remaining=0, used=0, max_total=0)
+    agent._budget_grace_call = False
+    agent._handle_max_iterations = lambda *_args: "host response"
+    monkeypatch.setattr(conversation_loop, "build_turn_context", lambda *_args, **_kwargs: context)
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lambda *_args, **_kwargs: [])
+
+    result = conversation_loop.run_conversation(agent, "request")
+
+    assert result["completed"] is False
+    assert result["turn_control_finalization"] == {
+        "status": "redirect", "completed": False, "action": "redirect",
+        "correction_remaining": 0, "correction_consumed": True,
+    }
+
 def test_external_action_contract_preserves_only_generic_control_fields() -> None:
     from agent.turn_control import resolve_external_action
 
@@ -240,6 +269,27 @@ def test_external_action_contract_fails_closed_for_unknown_action() -> None:
     assert resolve_external_action({"action": "execute"}) is None
 
 
+def test_finalizer_consumes_redirect_budget_and_reports_action_metadata(monkeypatch):
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lambda *_args, **_kwargs: [])
+    result = finalize_turn(
+        _Agent(), final_response="host response", api_call_count=1, interrupted=False,
+        failed=False, messages=[{"role": "user", "content": "request"}, {"role": "assistant", "content": "host response"}],
+        conversation_history=[], effective_task_id="task-1", turn_id="turn-1",
+        user_message="request", original_user_message="request", _should_review_memory=False,
+        _turn_exit_reason="text_response(final)",
+        turn_control={"action": "redirect", "bounded_correction": {"remaining": 1}},
+    )
+
+    assert result["completed"] is False
+    assert result["turn_control_finalization"] == {
+        "status": "redirect",
+        "completed": False,
+        "action": "redirect",
+        "correction_remaining": 0,
+        "correction_consumed": True,
+    }
+
+
 def test_finalizer_applies_redirect_envelope_and_exhausted_correction_budget(monkeypatch):
     monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lambda *_args, **_kwargs: [])
     result = finalize_turn(
@@ -251,4 +301,30 @@ def test_finalizer_applies_redirect_envelope_and_exhausted_correction_budget(mon
         turn_control={"action": "redirect", "bounded_correction": {"remaining": 0}},
     )
     assert result["completed"] is False
-    assert result["turn_control_finalization"] == {"status": "budget_exhausted", "completed": False}
+    assert result["turn_control_finalization"] == {
+        "status": "budget_exhausted",
+        "completed": False,
+        "action": "redirect",
+        "correction_remaining": 0,
+        "correction_consumed": False,
+    }
+
+
+def test_finalizer_applies_approve_stop_and_unavailable_actions(monkeypatch):
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lambda *_args, **_kwargs: [])
+    expected = {
+        "approve": (True, "approve"),
+        "stop": (True, "stop"),
+        "unavailable": (False, "unavailable"),
+    }
+    for action, (completed, status) in expected.items():
+        result = finalize_turn(
+            _Agent(), final_response="host response", api_call_count=1, interrupted=False,
+            failed=False, messages=[{"role": "user", "content": "request"}, {"role": "assistant", "content": "host response"}],
+            conversation_history=[], effective_task_id="task-1", turn_id="turn-1",
+            user_message="request", original_user_message="request", _should_review_memory=False,
+            _turn_exit_reason="text_response(final)", turn_control={"action": action},
+        )
+        assert result["completed"] is completed
+        assert result["turn_control_finalization"]["status"] == status
+        assert result["turn_control_finalization"]["action"] == action
