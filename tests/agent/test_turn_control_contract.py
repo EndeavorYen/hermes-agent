@@ -8,10 +8,15 @@ from types import SimpleNamespace
 
 from agent.turn_finalizer import finalize_turn
 from agent.turn_context import TurnContext
+from tests.agent.test_api_content_sidecar import (
+    _text_resp,
+    wire_env as redirect_wire_env,
+)
 
 
 class _Agent:
     def __init__(self) -> None:
+        self.api_mode = "chat_completions"
         self.max_iterations = 8
         self.iteration_budget = SimpleNamespace(remaining=7, used=1, max_total=8)
         self.quiet_mode = True
@@ -37,6 +42,7 @@ class _Agent:
         self._skill_nudge_interval = 0
         self._iters_since_skill = 0
         self.valid_tool_names = []
+        self._budget_grace_call = False
 
     def _handle_max_iterations(self, *_args):
         raise AssertionError("not expected")
@@ -226,7 +232,7 @@ def test_turn_context_envelope_reaches_real_conversation_finalizer(monkeypatch):
     agent.max_iterations = 0
     agent.iteration_budget = SimpleNamespace(remaining=0, used=0, max_total=0)
     agent._budget_grace_call = False
-    agent._handle_max_iterations = lambda *_args: "host response"
+    monkeypatch.setattr(agent, "_handle_max_iterations", lambda *_args: "host response")
     monkeypatch.setattr(conversation_loop, "build_turn_context", lambda *_args, **_kwargs: context)
     monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lambda *_args, **_kwargs: [])
 
@@ -269,32 +275,96 @@ def test_external_action_contract_fails_closed_for_unknown_action() -> None:
     assert resolve_external_action({"action": "execute"}) is None
 
 
-def test_redirect_schedules_two_role_safe_bounded_correction_cycles() -> None:
-    from agent.conversation_loop import _apply_active_turn_redirect
-    from agent.turn_control import schedule_external_correction
+def test_run_conversation_executes_bounded_redirects_through_production_loop(
+    redirect_wire_env, monkeypatch,
+) -> None:
+    """Removing the production redirect branch must break this contract."""
+    from agent import turn_control
+    from agent import turn_finalizer
 
-    agent = SimpleNamespace(
-        _current_streamed_assistant_text="", _stream_needs_break=False,
-        _strip_think_blocks=lambda text: text,
+    make_agent, handler, _db, _session_id = redirect_wire_env
+    agent = make_agent()
+    agent.max_iterations = 2
+    monkeypatch.setattr(
+        agent,
+        "_handle_max_iterations",
+        lambda *_args: "bounded correction exhausted",
     )
     envelope = {
         "action": "redirect", "goal": "repair selected output",
         "bounded_correction": {"remaining": 2},
     }
-    messages = [{"role": "user", "content": "original"}]
+    handler.response_queue.extend([
+        _text_resp("first terminal response"),
+        _text_resp("second terminal response"),
+    ])
 
-    first = schedule_external_correction(envelope)
-    _apply_active_turn_redirect(agent, messages, first["correction_input"])
-    second = schedule_external_correction(envelope)
-    _apply_active_turn_redirect(agent, messages, second["correction_input"])
-    exhausted = schedule_external_correction(envelope)
+    lifecycle_calls: list[str] = []
 
-    assert first["correction_remaining"] == 1
-    assert second["correction_remaining"] == 0
+    def lifecycle(hook_name, **_kwargs):
+        lifecycle_calls.append(hook_name)
+        if hook_name == "pre_llm_call":
+            return [{"turn_control": envelope}]
+        return []
+
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", lifecycle)
+
+    transitions: list[tuple[int, int, str]] = []
+    real_schedule = turn_control.schedule_external_correction
+
+    def tracked_schedule(current):
+        before = current["bounded_correction"]["remaining"]
+        outcome = real_schedule(current)
+        assert outcome is not None
+        transitions.append(
+            (before, current["bounded_correction"]["remaining"], outcome["status"])
+        )
+        return outcome
+
+    monkeypatch.setattr(turn_control, "schedule_external_correction", tracked_schedule)
+
+    finalization = {"calls": 0, "persist_calls": 0, "active": False}
+    real_finalize = turn_finalizer.finalize_turn
+    real_persist = agent._persist_session
+
+    def tracked_persist(messages, conversation_history=None):
+        if finalization["active"]:
+            finalization["persist_calls"] += 1
+        return real_persist(messages, conversation_history)
+
+    def tracked_finalize(*args, **kwargs):
+        finalization["calls"] += 1
+        finalization["active"] = True
+        try:
+            return real_finalize(*args, **kwargs)
+        finally:
+            finalization["active"] = False
+
+    monkeypatch.setattr(agent, "_persist_session", tracked_persist)
+    monkeypatch.setattr(turn_finalizer, "finalize_turn", tracked_finalize)
+
+    result = agent.run_conversation(
+        "original request", conversation_history=[], task_id="redirect-task"
+    )
+
+    assert transitions == [(2, 1, "redirect"), (1, 0, "redirect")]
     assert envelope["bounded_correction"]["remaining"] == 0
-    assert exhausted["status"] == "budget_exhausted"
-    assert exhausted["correction_consumed"] is False
-    assert [message["role"] for message in messages] == ["user", "assistant", "user", "assistant", "user"]
+    llm_requests = [request for request in handler.captured_requests if "messages" in request]
+    assert len(llm_requests) == 2
+    second_input = llm_requests[1]["messages"]
+    assert second_input[-1]["role"] == "user"
+    assert second_input[-1]["content"] == "repair selected output"
+    roles = [message["role"] for message in result["messages"]]
+    assert all(left != right for left, right in zip(roles, roles[1:]))
+    assert finalization == {"calls": 1, "persist_calls": 1, "active": False}
+    assert result["turn_control_finalization"] == {
+        "status": "budget_exhausted",
+        "completed": False,
+        "action": "redirect",
+        "correction_remaining": 0,
+        "correction_consumed": False,
+    }
+    assert lifecycle_calls.count("post_llm_call") == 1
 
 
 def test_finalizer_consumes_redirect_budget_and_reports_action_metadata(monkeypatch):
