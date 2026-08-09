@@ -65,7 +65,7 @@ CATALOG = {
         "status": "present",
     },
     "raphael-control": {
-        "test_path": "tests/tools/test_image_generation_plugin_dispatch.py",
+        "test_path": "tests/agent/test_turn_control_contract.py",
         "status": "present",
     },
     "image-first-video": {
@@ -141,6 +141,13 @@ def test_slack_visual_reference_contract_is_present_after_task8_proof():
 
 def test_external_turn_control_is_present_after_generic_action_proof():
     assert CATALOG["external-turn-control"] == {
+        "test_path": "tests/agent/test_turn_control_contract.py",
+        "status": "present",
+    }
+
+
+def test_raphael_control_is_present_only_after_bounded_turn_control_proof():
+    assert CATALOG["raphael-control"] == {
         "test_path": "tests/agent/test_turn_control_contract.py",
         "status": "present",
     }
