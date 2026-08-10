@@ -661,6 +661,327 @@ class TestImportIsolationAndBounds:
     def _snapshot(root: Path):
         return TestImportArchiveValidation._snapshot_tree(root)
 
+    @staticmethod
+    def _corrupt_stored_member_payload(zip_path: Path, member_name: str) -> None:
+        """Flip payload bytes without updating the member CRC."""
+        with zipfile.ZipFile(zip_path) as zf:
+            info = zf.getinfo(member_name)
+        assert info.compress_type == zipfile.ZIP_STORED
+        archive = bytearray(zip_path.read_bytes())
+        header = info.header_offset
+        assert archive[header : header + 4] == b"PK\x03\x04"
+        name_length = int.from_bytes(archive[header + 26 : header + 28], "little")
+        extra_length = int.from_bytes(archive[header + 28 : header + 30], "little")
+        payload = header + 30 + name_length + extra_length
+        assert info.compress_size > 0
+        archive[payload] ^= 0x01
+        zip_path.write_bytes(archive)
+
+    @staticmethod
+    def _increase_central_declared_size(zip_path: Path, member_name: str) -> None:
+        """Make central metadata claim one extra expanded byte."""
+        archive = bytearray(zip_path.read_bytes())
+        wanted = member_name.encode()
+        cursor = 0
+        while True:
+            header = archive.find(b"PK\x01\x02", cursor)
+            assert header >= 0, f"central directory entry missing for {member_name}"
+            name_length = int.from_bytes(
+                archive[header + 28 : header + 30], "little"
+            )
+            extra_length = int.from_bytes(
+                archive[header + 30 : header + 32], "little"
+            )
+            comment_length = int.from_bytes(
+                archive[header + 32 : header + 34], "little"
+            )
+            name_start = header + 46
+            name_end = name_start + name_length
+            if bytes(archive[name_start:name_end]) == wanted:
+                size_offset = header + 24
+                declared = int.from_bytes(
+                    archive[size_offset : size_offset + 4], "little"
+                )
+                archive[size_offset : size_offset + 4] = (declared + 1).to_bytes(
+                    4, "little"
+                )
+                zip_path.write_bytes(archive)
+                return
+            cursor = name_end + extra_length + comment_length
+
+    def test_late_crc_failure_leaves_all_destination_roots_unchanged(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("config.yaml", "model: replacement\n")
+            zf.writestr("_external/provider/state.json", '{"replacement":true}')
+        self._corrupt_stored_member_payload(
+            zip_path, "_external/provider/state.json"
+        )
+
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        external_root = rehearsal_root / "external"
+        hermes_home.mkdir(parents=True)
+        external_root.mkdir()
+        (hermes_home / "config.yaml").write_text("model: existing\n")
+        (hermes_home / "sentinel.txt").write_text("keep\n")
+        (external_root / "sentinel.json").write_text('{"keep":true}')
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "operator-home")
+
+        import hermes_cli.backup as backup_mod
+
+        before_hermes = self._snapshot(hermes_home)
+        before_external = self._snapshot(external_root)
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(
+                Namespace(
+                    zipfile=str(zip_path),
+                    force=True,
+                    skip_external=False,
+                    external_root=str(external_root),
+                )
+            )
+        assert exc_info.value.code == 1
+        assert self._snapshot(hermes_home) == before_hermes
+        assert self._snapshot(external_root) == before_external
+
+    def test_late_actual_size_mismatch_leaves_existing_target_unchanged(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("config.yaml", "model: replacement\n")
+            zf.writestr("sessions/late.json", '{"valid":true}')
+        self._increase_central_declared_size(zip_path, "sessions/late.json")
+
+        hermes_home = tmp_path / "destination"
+        hermes_home.mkdir()
+        (hermes_home / "config.yaml").write_text("model: existing\n")
+        (hermes_home / "sentinel.txt").write_text("keep\n")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        before = self._snapshot(hermes_home)
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot(hermes_home) == before
+
+    @pytest.mark.parametrize("source_change", ["mutate", "replace"])
+    def test_source_change_after_integrity_pass_cannot_change_extraction(
+        self, tmp_path, monkeypatch, source_change
+    ):
+        zip_path = tmp_path / "archive.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("config.yaml", "model: selected\n")
+            zf.writestr("sessions/late.json", '{"selected":true}')
+        replacement_path = tmp_path / "replacement.zip"
+        with zipfile.ZipFile(
+            replacement_path, "w", compression=zipfile.ZIP_STORED
+        ) as zf:
+            zf.writestr("config.yaml", "model: replaced-source\n")
+            zf.writestr("sessions/late.json", '{"selected":false}')
+
+        hermes_home = tmp_path / "destination"
+        hermes_home.mkdir()
+        (hermes_home / "config.yaml").write_text("model: existing\n")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        before = self._snapshot(hermes_home)
+        original_read = zipfile.ZipExtFile.read
+        source_changed = False
+        destination_unchanged_at_change = False
+
+        def changing_read(stream, size=-1):
+            nonlocal source_changed, destination_unchanged_at_change
+            data = original_read(stream, size)
+            if (
+                not source_changed
+                and getattr(stream, "name", None) == "sessions/late.json"
+                and data == b""
+            ):
+                destination_unchanged_at_change = self._snapshot(hermes_home) == before
+                if source_change == "mutate":
+                    self._corrupt_stored_member_payload(
+                        zip_path, "sessions/late.json"
+                    )
+                else:
+                    os.replace(replacement_path, zip_path)
+                source_changed = True
+            return data
+
+        monkeypatch.setattr(zipfile.ZipExtFile, "read", changing_read)
+        backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+
+        assert source_changed
+        assert destination_unchanged_at_change
+        assert (hermes_home / "config.yaml").read_text() == "model: selected\n"
+        assert (hermes_home / "sessions" / "late.json").read_text() == (
+            '{"selected":true}'
+        )
+
+    def test_large_member_is_bounded_and_fully_streamed_twice(
+        self, tmp_path, monkeypatch
+    ):
+        payload = b"model: safe\n" + (b"x" * (64 * 1024))
+        zip_path = tmp_path / "archive.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("config.yaml", payload)
+        hermes_home = tmp_path / "destination"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        original_read = zipfile.ZipExtFile.read
+        expanded_bytes = 0
+
+        def guarded_read(stream, size=-1):
+            nonlocal expanded_bytes
+            assert 0 < size <= 1024
+            data = original_read(stream, size)
+            if getattr(stream, "name", None) == "config.yaml":
+                expanded_bytes += len(data)
+            return data
+
+        monkeypatch.setattr(
+            backup_mod, "_IMPORT_STREAM_CHUNK_BYTES", 1024, raising=False
+        )
+        monkeypatch.setattr(zipfile.ZipExtFile, "read", guarded_read)
+        backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+
+        assert expanded_bytes == len(payload) * 2
+        assert (hermes_home / "config.yaml").read_bytes() == payload
+
+    def test_archive_size_cap_fails_before_destination_writes(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path, [("config.yaml", "model: safe\n", None)]
+        )
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        monkeypatch.setattr(
+            backup_mod,
+            "_IMPORT_MAX_ARCHIVE_BYTES",
+            zip_path.stat().st_size - 1,
+            raising=False,
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert not hermes_home.exists()
+
+    def test_symlink_archive_source_fails_before_destination_writes(
+        self, tmp_path, monkeypatch
+    ):
+        real_archive = tmp_path / "real-archive.zip"
+        TestImportArchiveValidation._write_members(
+            real_archive, [("config.yaml", "model: safe\n", None)]
+        )
+        zip_path = tmp_path / "archive-link.zip"
+        try:
+            zip_path.symlink_to(real_archive)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable in test environment: {exc}")
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert not hermes_home.exists()
+
+    def test_snapshot_cleanup_is_attempted_for_invalid_archive(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "invalid.zip"
+        zip_path.write_bytes(b"not a zip")
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        real_temporary_file = backup_mod.tempfile.TemporaryFile
+        close_calls = 0
+
+        class TrackingTemporaryFile:
+            def __init__(self, *args, **kwargs):
+                self._file = real_temporary_file(*args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._file, name)
+
+            def close(self):
+                nonlocal close_calls
+                close_calls += 1
+                self._file.close()
+
+        monkeypatch.setattr(
+            backup_mod.tempfile, "TemporaryFile", TrackingTemporaryFile
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert close_calls == 1
+        assert not hermes_home.exists()
+
+    def test_snapshot_cleanup_error_does_not_reclassify_successful_import(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path, [("config.yaml", "model: safe\n", None)]
+        )
+        hermes_home = tmp_path / "destination"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        real_temporary_file = backup_mod.tempfile.TemporaryFile
+        close_calls = 0
+
+        class CloseErrorTemporaryFile:
+            def __init__(self, *args, **kwargs):
+                self._file = real_temporary_file(*args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._file, name)
+
+            def close(self):
+                nonlocal close_calls
+                close_calls += 1
+                self._file.close()
+                raise OSError("fixture cleanup failure")
+
+        monkeypatch.setattr(
+            backup_mod.tempfile, "TemporaryFile", CloseErrorTemporaryFile
+        )
+        backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+
+        assert close_calls == 1
+        assert (hermes_home / "config.yaml").read_text() == "model: safe\n"
+
     def test_nondefault_home_requires_external_policy_before_writes(
         self, tmp_path, monkeypatch
     ):

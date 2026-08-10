@@ -20,10 +20,12 @@ import tempfile
 import time
 import unicodedata
 import zipfile
+import zlib
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional
 
 from hermes_constants import (
     _get_platform_default_hermes_home,
@@ -701,6 +703,7 @@ _BACKUP_MARKERS = {"config.yaml", ".env", "state.db"}
 _IMPORT_MAX_MEMBERS = 100_000
 _IMPORT_MAX_MEMBER_BYTES = 8 * 1024**3
 _IMPORT_MAX_TOTAL_BYTES = 32 * 1024**3
+_IMPORT_MAX_ARCHIVE_BYTES = 32 * 1024**3
 _IMPORT_MAX_COMPRESSION_RATIO = 10_000.0
 _IMPORT_STREAM_CHUNK_BYTES = 1024 * 1024
 _IMPORT_COMPRESSION_TYPES = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
@@ -728,6 +731,119 @@ class _ImportZipMember:
 class _ValidatedBackupZip:
     prefix: str
     files: tuple[_ImportZipMember, ...]
+
+
+def _write_all_to_fd(destination_fd: int, chunk: bytes) -> None:
+    """Write one already-bounded chunk, rejecting zero-progress writes."""
+    view = memoryview(chunk)
+    while view:
+        written = os.write(destination_fd, view)
+        if written <= 0:
+            raise _BackupValidationError("bounded file write made no progress")
+        view = view[written:]
+
+
+def _close_archive_snapshot(snapshot: BinaryIO) -> None:
+    """Best-effort close for the private import snapshot."""
+    try:
+        snapshot.close()
+    except Exception:
+        # Extraction may already have completed. A temporary-file close error
+        # is cleanup evidence, not grounds to misreport a successful import as
+        # a failed transaction after destination replacements have committed.
+        logger.warning("Private backup snapshot cleanup failed")
+
+
+def _copy_archive_to_private_snapshot(zip_path: Path) -> BinaryIO:
+    """Bounded-copy one no-follow regular archive into a private temp file."""
+    if _IMPORT_MAX_ARCHIVE_BYTES < 0 or _IMPORT_STREAM_CHUNK_BYTES <= 0:
+        raise _BackupValidationError("backup archive limits are invalid")
+
+    source_fd: int | None = None
+    snapshot: BinaryIO | None = None
+    try:
+        source_fd = os.open(
+            zip_path,
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
+        initial_stat = os.fstat(source_fd)
+        if not stat.S_ISREG(initial_stat.st_mode):
+            raise _BackupValidationError("backup archive source is not a regular file")
+        if initial_stat.st_size > _IMPORT_MAX_ARCHIVE_BYTES:
+            raise _BackupValidationError("backup archive exceeds the compressed-size limit")
+
+        snapshot = tempfile.TemporaryFile(mode="w+b", prefix="hermes-import-")
+        snapshot_fd = snapshot.fileno()
+        if not stat.S_ISREG(os.fstat(snapshot_fd).st_mode):
+            raise _BackupValidationError("private backup snapshot is not a regular file")
+        os.fchmod(snapshot_fd, 0o600)
+
+        total = 0
+        while True:
+            request_size = min(
+                _IMPORT_STREAM_CHUNK_BYTES,
+                _IMPORT_MAX_ARCHIVE_BYTES - total + 1,
+            )
+            if request_size <= 0:
+                raise _BackupValidationError(
+                    "backup archive exceeds the compressed-size limit"
+                )
+            chunk = os.read(source_fd, request_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _IMPORT_MAX_ARCHIVE_BYTES:
+                raise _BackupValidationError(
+                    "backup archive exceeds the compressed-size limit"
+                )
+            _write_all_to_fd(snapshot_fd, chunk)
+
+        final_stat = os.fstat(source_fd)
+        if total != initial_stat.st_size or (
+            final_stat.st_dev,
+            final_stat.st_ino,
+            final_stat.st_size,
+            final_stat.st_mtime_ns,
+            final_stat.st_ctime_ns,
+        ) != (
+            initial_stat.st_dev,
+            initial_stat.st_ino,
+            initial_stat.st_size,
+            initial_stat.st_mtime_ns,
+            initial_stat.st_ctime_ns,
+        ):
+            raise _BackupValidationError("backup archive changed while snapshotting")
+
+        os.fsync(snapshot_fd)
+        snapshot.seek(0)
+        return snapshot
+    except _BackupValidationError:
+        if snapshot is not None:
+            _close_archive_snapshot(snapshot)
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        if snapshot is not None:
+            _close_archive_snapshot(snapshot)
+        raise _BackupValidationError("backup archive snapshot failed safely") from exc
+    finally:
+        if source_fd is not None:
+            try:
+                os.close(source_fd)
+            except OSError:
+                pass
+
+
+@contextmanager
+def _private_archive_snapshot(zip_path: Path) -> Iterator[BinaryIO]:
+    """Yield the private snapshot and always attempt cleanup."""
+    snapshot = _copy_archive_to_private_snapshot(zip_path)
+    try:
+        yield snapshot
+    finally:
+        _close_archive_snapshot(snapshot)
 
 
 def _canonical_zip_member(info: zipfile.ZipInfo) -> _CanonicalZipMember:
@@ -1148,12 +1264,14 @@ def _preflight_import_member(root_fd: int, member: _ImportZipMember) -> None:
         os.close(parent_fd)
 
 
-def _stream_zip_member_to_fd(
+def _stream_zip_member(
     zf: zipfile.ZipFile,
     member: _ImportZipMember,
-    destination_fd: int,
+    destination_fd: int | None,
 ) -> None:
-    """Copy one pre-bounded member without an unbounded in-memory read."""
+    """Fully consume one member with bounded reads and optional bounded writes."""
+    if _IMPORT_STREAM_CHUNK_BYTES <= 0:
+        raise _BackupValidationError("ZIP streaming chunk limit is invalid")
     total = 0
     try:
         with zf.open(member.info) as source:
@@ -1171,21 +1289,42 @@ def _stream_zip_member_to_fd(
                     raise _BackupValidationError(
                         "ZIP member exceeded its validated expanded size"
                     )
-                view = memoryview(chunk)
-                while view:
-                    written = os.write(destination_fd, view)
-                    if written <= 0:
-                        raise _BackupValidationError(
-                            "backup destination write made no progress"
-                        )
-                    view = view[written:]
+                if destination_fd is not None:
+                    _write_all_to_fd(destination_fd, chunk)
     except _BackupValidationError:
         raise
-    except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
+    except (
+        OSError,
+        EOFError,
+        RuntimeError,
+        ValueError,
+        NotImplementedError,
+        zipfile.BadZipFile,
+        zlib.error,
+    ) as exc:
         raise _BackupValidationError("ZIP member streaming failed safely") from exc
     if total != member.info.file_size:
         raise _BackupValidationError("ZIP member expanded size did not match metadata")
-    os.fsync(destination_fd)
+    if destination_fd is not None:
+        os.fsync(destination_fd)
+
+
+def _preflight_backup_stream_integrity(
+    zf: zipfile.ZipFile,
+    members: tuple[_ImportZipMember, ...],
+) -> None:
+    """Force decompression, CRC, and actual-size checks before any writes."""
+    for member in members:
+        _stream_zip_member(zf, member, None)
+
+
+def _stream_zip_member_to_fd(
+    zf: zipfile.ZipFile,
+    member: _ImportZipMember,
+    destination_fd: int,
+) -> None:
+    """Copy one prevalidated member without an unbounded in-memory read."""
+    _stream_zip_member(zf, member, destination_fd)
 
 
 def _write_import_member(
@@ -1323,19 +1462,22 @@ def _write_import_member(
 
 def run_import(args) -> None:
     """Restore a Hermes backup from a zip file."""
-    zip_path = Path(args.zipfile).expanduser().resolve()
-
-    if not zip_path.is_file():
-        print(f"Error: File not found: {zip_path}")
-        sys.exit(1)
-
-    if not zipfile.is_zipfile(zip_path):
-        print(f"Error: Not a valid zip file: {zip_path}")
-        sys.exit(1)
+    zip_path = Path(args.zipfile).expanduser().absolute()
 
     hermes_root = get_default_hermes_root()
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
+    with ExitStack() as stack:
+        try:
+            _require_safe_extraction_primitives()
+            snapshot = stack.enter_context(_private_archive_snapshot(zip_path))
+            zf = stack.enter_context(zipfile.ZipFile(snapshot, "r"))
+        except _BackupValidationError as exc:
+            print(f"Error: {exc}")
+            sys.exit(1)
+        except (OSError, RuntimeError, ValueError, zipfile.BadZipFile):
+            print("Error: Backup archive is not a valid ZIP file")
+            sys.exit(1)
+
         try:
             validated = _validated_backup_zip(zf)
         except _BackupValidationError as exc:
@@ -1366,6 +1508,7 @@ def run_import(args) -> None:
                 skip_external,
             )
             _require_safe_extraction_primitives()
+            _preflight_backup_stream_integrity(zf, members)
         except _BackupValidationError as exc:
             print(f"Error: {exc}")
             sys.exit(1)
