@@ -28,4 +28,15 @@ def build_import_cmd_parser(subparsers, *, cmd_import: Callable) -> None:
         action="store_true",
         help="Overwrite existing files without confirmation",
     )
+    external_policy = import_parser.add_mutually_exclusive_group()
+    external_policy.add_argument(
+        "--skip-external",
+        action="store_true",
+        help="Skip backup entries from the reserved _external/ namespace",
+    )
+    external_policy.add_argument(
+        "--external-root",
+        metavar="PATH",
+        help="Restore _external/ entries to an existing contained directory",
+    )
     import_parser.set_defaults(func=cmd_import)

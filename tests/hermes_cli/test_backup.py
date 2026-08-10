@@ -513,8 +513,31 @@ class TestImportArchiveValidation:
                 ("wrapper/caf\N{LATIN SMALL LETTER E WITH ACUTE}.txt", "one\n", None),
                 ("wrapper/cafe\N{COMBINING ACUTE ACCENT}.txt", "two\n", None),
             ],
+            [
+                ("config.yaml", "model: {}\n", None),
+                ("a", "file\n", None),
+                ("a/b", "child\n", None),
+            ],
+            [
+                ("config.yaml", "model: {}\n", None),
+                ("a/", "", stat.S_IFDIR),
+                ("a", "file\n", None),
+            ],
+            [
+                ("config.yaml", "model: {}\n", None),
+                ("Folder", "file\n", None),
+                ("folder/child", "child\n", None),
+            ],
         ],
-        ids=["duplicate-header", "post-strip-dot", "casefold", "unicode"],
+        ids=[
+            "duplicate-header",
+            "post-strip-dot",
+            "casefold",
+            "unicode",
+            "file-ancestor",
+            "directory-file",
+            "normalized-ancestor",
+        ],
     )
     def test_rejects_duplicate_or_colliding_destinations_without_writes(
         self, tmp_path, monkeypatch, members
@@ -625,6 +648,488 @@ class TestImportArchiveValidation:
         run_import(Namespace(zipfile=str(zip_path), force=True))
         assert (hermes_home / "config.yaml").read_text() == "model: safe\n"
         assert (hermes_home / "skills" / "example" / "SKILL.md").exists()
+
+
+class TestImportIsolationAndBounds:
+    @staticmethod
+    def _write_external_archive(zip_path: Path) -> None:
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config.yaml", "model: safe\n")
+            zf.writestr("_external/.honcho/config.json", '{"fixture":true}')
+
+    @staticmethod
+    def _snapshot(root: Path):
+        return TestImportArchiveValidation._snapshot_tree(root)
+
+    def test_nondefault_home_requires_external_policy_before_writes(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        self._write_external_archive(zip_path)
+        real_home = tmp_path / "real-home"
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        real_home.mkdir()
+        rehearsal_root.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: real_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    def test_skip_external_keeps_real_home_untouched(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        zip_path = tmp_path / "archive.zip"
+        self._write_external_archive(zip_path)
+        real_home = tmp_path / "real-home"
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        real_home.mkdir()
+        rehearsal_root.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: real_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        before_real_home = self._snapshot(real_home)
+
+        from hermes_cli.backup import run_import
+
+        run_import(
+            Namespace(
+                zipfile=str(zip_path),
+                force=True,
+                skip_external=True,
+                external_root=None,
+            )
+        )
+
+        assert (hermes_home / "config.yaml").read_text() == "model: safe\n"
+        assert self._snapshot(real_home) == before_real_home
+        output = capsys.readouterr().out
+        assert "_external/" in output
+        assert ".honcho" not in output
+        assert "config.json" not in output
+
+    def test_nondefault_import_does_not_install_profile_aliases_in_real_home(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path,
+            [
+                ("config.yaml", "model: safe\n", None),
+                ("profiles/coder/config.yaml", "model: safe\n", None),
+            ],
+        )
+        real_home = tmp_path / "real-home"
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        real_home.mkdir()
+        rehearsal_root.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: real_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        before_real_home = self._snapshot(real_home)
+
+        from hermes_cli.backup import run_import
+
+        run_import(
+            Namespace(
+                zipfile=str(zip_path),
+                force=True,
+                skip_external=True,
+                external_root=None,
+            )
+        )
+
+        assert (hermes_home / "profiles" / "coder" / "config.yaml").exists()
+        assert self._snapshot(real_home) == before_real_home
+
+    def test_explicit_external_root_stays_in_disposable_boundary(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        self._write_external_archive(zip_path)
+        real_home = tmp_path / "real-home"
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        external_root = rehearsal_root / "external"
+        real_home.mkdir()
+        rehearsal_root.mkdir()
+        external_root.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: real_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        before_real_home = self._snapshot(real_home)
+
+        from hermes_cli.backup import run_import
+
+        run_import(
+            Namespace(
+                zipfile=str(zip_path),
+                force=True,
+                skip_external=False,
+                external_root=str(external_root),
+            )
+        )
+
+        assert (hermes_home / "config.yaml").exists()
+        assert (external_root / ".honcho" / "config.json").exists()
+        assert self._snapshot(real_home) == before_real_home
+
+    def test_external_root_outside_import_boundary_fails_before_writes(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        self._write_external_archive(zip_path)
+        real_home = tmp_path / "real-home"
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        external_root = tmp_path / "outside"
+        real_home.mkdir()
+        rehearsal_root.mkdir()
+        external_root.mkdir()
+        monkeypatch.setattr(Path, "home", lambda: real_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(
+                Namespace(
+                    zipfile=str(zip_path),
+                    force=True,
+                    skip_external=False,
+                    external_root=str(external_root),
+                )
+            )
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    def test_external_root_symlink_fails_before_writes(self, tmp_path, monkeypatch):
+        zip_path = tmp_path / "archive.zip"
+        self._write_external_archive(zip_path)
+        real_home = tmp_path / "real-home"
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        actual_external = rehearsal_root / "actual-external"
+        external_root = rehearsal_root / "external-link"
+        real_home.mkdir()
+        rehearsal_root.mkdir()
+        actual_external.mkdir()
+        try:
+            external_root.symlink_to(actual_external, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable in test environment: {exc}")
+        monkeypatch.setattr(Path, "home", lambda: real_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(
+                Namespace(
+                    zipfile=str(zip_path),
+                    force=True,
+                    skip_external=False,
+                    external_root=str(external_root),
+                )
+            )
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    def test_external_root_parent_symlink_fails_before_writes(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        self._write_external_archive(zip_path)
+        real_home = tmp_path / "real-home"
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        actual_parent = rehearsal_root / "actual-parent"
+        external_root = rehearsal_root / "parent-link" / "external"
+        real_home.mkdir()
+        rehearsal_root.mkdir()
+        (actual_parent / "external").mkdir(parents=True)
+        try:
+            (rehearsal_root / "parent-link").symlink_to(
+                actual_parent, target_is_directory=True
+            )
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable in test environment: {exc}")
+        monkeypatch.setattr(Path, "home", lambda: real_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(
+                Namespace(
+                    zipfile=str(zip_path),
+                    force=True,
+                    skip_external=False,
+                    external_root=str(external_root),
+                )
+            )
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    def test_unsupported_safe_primitives_fail_before_writes(
+        self, tmp_path, monkeypatch
+    ):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path, [("config.yaml", "model: safe\n", None)]
+        )
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        monkeypatch.setattr(backup_mod.os, "supports_dir_fd", set())
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    @pytest.mark.parametrize(
+        ("limit_name", "limit", "members"),
+        [
+            (
+                "_IMPORT_MAX_MEMBERS",
+                1,
+                [("config.yaml", "model: safe\n", None), ("extra.txt", "x", None)],
+            ),
+            (
+                "_IMPORT_MAX_MEMBER_BYTES",
+                4,
+                [("config.yaml", "model: safe\n", None)],
+            ),
+            (
+                "_IMPORT_MAX_TOTAL_BYTES",
+                8,
+                [("config.yaml", "12345", None), ("extra.txt", "12345", None)],
+            ),
+        ],
+        ids=["member-count", "member-size", "expanded-total"],
+    )
+    def test_resource_limits_fail_before_writes(
+        self, tmp_path, monkeypatch, limit_name, limit, members
+    ):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(zip_path, members)
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        monkeypatch.setattr(backup_mod, limit_name, limit, raising=False)
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    def test_compression_ratio_limit_fails_before_writes(self, tmp_path, monkeypatch):
+        zip_path = tmp_path / "archive.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config.yaml", "A" * 4096)
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        monkeypatch.setattr(
+            backup_mod, "_IMPORT_MAX_COMPRESSION_RATIO", 2.0, raising=False
+        )
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    def test_encrypted_member_fails_before_writes(self, tmp_path, monkeypatch):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path, [("config.yaml", "model: safe\n", None)]
+        )
+        archive = bytearray(zip_path.read_bytes())
+        for signature, flag_offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+            position = archive.find(signature)
+            assert position >= 0
+            offset = position + flag_offset
+            flags = int.from_bytes(archive[offset : offset + 2], "little") | 1
+            archive[offset : offset + 2] = flags.to_bytes(2, "little")
+        zip_path.write_bytes(archive)
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    def test_unsupported_compression_fails_before_writes(self, tmp_path, monkeypatch):
+        zip_path = tmp_path / "archive.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_BZIP2) as zf:
+            zf.writestr("config.yaml", "model: safe\n")
+        hermes_home = tmp_path / "destination"
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        from hermes_cli.backup import run_import
+
+        before = self._snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert self._snapshot(tmp_path) == before
+
+    def test_streaming_reader_never_uses_unbounded_read(self, tmp_path, monkeypatch):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path, [("config.yaml", "model: safe and bounded\n", None)]
+        )
+        hermes_home = tmp_path / "destination"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        original_read = zipfile.ZipExtFile.read
+        read_sizes = []
+
+        def guarded_read(stream, size=-1):
+            assert 0 < size <= 3
+            read_sizes.append(size)
+            return original_read(stream, size)
+
+        monkeypatch.setattr(backup_mod, "_IMPORT_STREAM_CHUNK_BYTES", 3, raising=False)
+        monkeypatch.setattr(zipfile.ZipExtFile, "read", guarded_read)
+        backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+
+        assert read_sizes
+        assert (hermes_home / "config.yaml").read_text() == (
+            "model: safe and bounded\n"
+        )
+
+    def test_parent_symlink_swap_cannot_escape_open_root(self, tmp_path, monkeypatch):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path,
+            [
+                ("config.yaml", "model: safe\n", None),
+                ("skills/example/SKILL.md", "# Example\n", None),
+            ],
+        )
+        hermes_home = tmp_path / "destination"
+        outside = tmp_path / "outside"
+        hermes_home.mkdir()
+        (hermes_home / "skills").mkdir()
+        outside.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        original_write = getattr(backup_mod, "_write_import_member", None)
+        assert original_write is not None
+        swapped = False
+
+        def racing_write(*args, **kwargs):
+            nonlocal swapped
+            member = args[1]
+            if member.destination_parts[-1] == "SKILL.md" and not swapped:
+                (hermes_home / "skills").rename(hermes_home / "skills-original")
+                (hermes_home / "skills").symlink_to(outside, target_is_directory=True)
+                swapped = True
+            return original_write(*args, **kwargs)
+
+        monkeypatch.setattr(backup_mod, "_write_import_member", racing_write)
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert not any(outside.iterdir())
+
+    def test_target_symlink_swap_is_not_followed(self, tmp_path, monkeypatch):
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path, [("config.yaml", "model: replacement\n", None)]
+        )
+        hermes_home = tmp_path / "destination"
+        outside = tmp_path / "outside.txt"
+        hermes_home.mkdir()
+        (hermes_home / "config.yaml").write_text("model: old\n")
+        outside.write_text("outside unchanged\n")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        import hermes_cli.backup as backup_mod
+
+        original_write = getattr(backup_mod, "_write_import_member", None)
+        assert original_write is not None
+        swapped = False
+
+        def racing_write(*args, **kwargs):
+            nonlocal swapped
+            if not swapped:
+                (hermes_home / "config.yaml").unlink()
+                (hermes_home / "config.yaml").symlink_to(outside)
+                swapped = True
+            return original_write(*args, **kwargs)
+
+        monkeypatch.setattr(backup_mod, "_write_import_member", racing_write)
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(Namespace(zipfile=str(zip_path), force=True))
+        assert exc_info.value.code == 1
+        assert outside.read_text() == "outside unchanged\n"
+
+
+def test_import_parser_exposes_mutually_exclusive_external_policy():
+    import argparse
+
+    from hermes_cli.subcommands.import_cmd import build_import_cmd_parser
+
+    parser = argparse.ArgumentParser(prog="hermes")
+    subparsers = parser.add_subparsers(dest="command")
+
+    def handler(_args):
+        return None
+
+    build_import_cmd_parser(subparsers, cmd_import=handler)
+
+    skipped = parser.parse_args(["import", "backup.zip", "--skip-external"])
+    assert skipped.skip_external is True
+    assert skipped.external_root is None
+    explicit = parser.parse_args(
+        ["import", "backup.zip", "--external-root", "/safe/external"]
+    )
+    assert explicit.skip_external is False
+    assert explicit.external_root == "/safe/external"
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "import",
+                "backup.zip",
+                "--skip-external",
+                "--external-root",
+                "/safe/external",
+            ]
+        )
 
 
 # ---------------------------------------------------------------------------

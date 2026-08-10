@@ -11,6 +11,7 @@ HERMES_HOME root.
 import json
 import logging
 import os
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -24,7 +25,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from hermes_constants import get_default_hermes_root, get_hermes_home, display_hermes_home
+from hermes_constants import (
+    _get_platform_default_hermes_home,
+    display_hermes_home,
+    get_default_hermes_root,
+    get_hermes_home,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -689,6 +695,16 @@ def run_backup(args) -> None:
 
 _BACKUP_MARKERS = {"config.yaml", ".env", "state.db"}
 
+# Import limits are intentionally above known large local backups (the Task 1
+# rehearsal archive is 49 files / 2.37 GiB expanded) while bounding ZIP bombs
+# before any destination is created. Tests monkeypatch these constants down.
+_IMPORT_MAX_MEMBERS = 100_000
+_IMPORT_MAX_MEMBER_BYTES = 8 * 1024**3
+_IMPORT_MAX_TOTAL_BYTES = 32 * 1024**3
+_IMPORT_MAX_COMPRESSION_RATIO = 10_000.0
+_IMPORT_STREAM_CHUNK_BYTES = 1024 * 1024
+_IMPORT_COMPRESSION_TYPES = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+
 
 class _BackupValidationError(ValueError):
     """Raised before import when a ZIP cannot map safely to one Hermes home."""
@@ -764,6 +780,28 @@ def _validated_backup_zip(zf: zipfile.ZipFile) -> _ValidatedBackupZip:
     infos = zf.infolist()
     if not infos:
         raise _BackupValidationError("zip archive is empty")
+    if len(infos) > _IMPORT_MAX_MEMBERS:
+        raise _BackupValidationError("zip archive exceeds the member-count limit")
+
+    total_expanded = 0
+    for info in infos:
+        if info.flag_bits & 0x1:
+            raise _BackupValidationError("encrypted ZIP members are not supported")
+        if info.compress_type not in _IMPORT_COMPRESSION_TYPES:
+            raise _BackupValidationError("ZIP member compression is not supported")
+        if info.file_size < 0 or info.compress_size < 0:
+            raise _BackupValidationError("ZIP member has an invalid declared size")
+        if info.file_size > _IMPORT_MAX_MEMBER_BYTES:
+            raise _BackupValidationError("ZIP member exceeds the expanded-size limit")
+        total_expanded += info.file_size
+        if total_expanded > _IMPORT_MAX_TOTAL_BYTES:
+            raise _BackupValidationError("ZIP archive exceeds the expanded-size limit")
+        if info.file_size:
+            if info.compress_size == 0:
+                raise _BackupValidationError("ZIP member has an unsafe compression ratio")
+            ratio = info.file_size / info.compress_size
+            if ratio > _IMPORT_MAX_COMPRESSION_RATIO:
+                raise _BackupValidationError("ZIP member has an unsafe compression ratio")
 
     members: list[_CanonicalZipMember] = []
     raw_names: set[str] = set()
@@ -872,38 +910,415 @@ def _detect_prefix(zf: zipfile.ZipFile) -> str:
         return ""
 
 
-def _checked_import_target(base: Path, parts: tuple[str, ...]) -> Path:
-    """Map validated components below a real base without following symlinks."""
-    if base.is_symlink() or (base.exists() and not base.is_dir()):
-        raise _BackupValidationError("import destination root is not a real directory")
+def _select_external_import_root(
+    args,
+    hermes_root: Path,
+    members: tuple[_ImportZipMember, ...],
+) -> tuple[Path | None, int]:
+    """Resolve explicit external policy before any import destination write."""
+    external_count = sum(member.external for member in members)
+    if not external_count:
+        return None, 0
 
+    skip_external = bool(getattr(args, "skip_external", False))
+    external_arg = getattr(args, "external_root", None)
+    if skip_external and external_arg:
+        raise _BackupValidationError("external import policies are mutually exclusive")
+    if skip_external:
+        return None, external_count
+
+    if external_arg:
+        external_root = Path(external_arg).expanduser()
+        if not external_root.is_absolute():
+            raise _BackupValidationError("external import root must be absolute")
+        if (
+            not external_root.exists()
+            or external_root.is_symlink()
+            or not external_root.is_dir()
+        ):
+            raise _BackupValidationError(
+                "external import root must be an existing real directory"
+            )
+        try:
+            allowed_root = hermes_root.parent.resolve(strict=True)
+            resolved_external = external_root.resolve(strict=True)
+            resolved_external.relative_to(allowed_root)
+            resolved_hermes = hermes_root.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise _BackupValidationError(
+                "external import root is outside the import boundary"
+            ) from exc
+        if (
+            resolved_external == resolved_hermes
+            or resolved_external in resolved_hermes.parents
+            or resolved_hermes in resolved_external.parents
+        ):
+            raise _BackupValidationError(
+                "external import root overlaps the Hermes import root"
+            )
+        return external_root, 0
+
+    default_root = _get_platform_default_hermes_home().absolute()
+    if hermes_root.absolute() != default_root:
+        raise _BackupValidationError(
+            "non-default Hermes imports require --skip-external or --external-root"
+        )
+    return Path.home().absolute(), 0
+
+
+def _validate_runtime_destination_map(
+    hermes_root: Path,
+    external_root: Path | None,
+    members: tuple[_ImportZipMember, ...],
+    skip_external: bool,
+) -> None:
+    """Reject cross-root destination overlap before opening a destination."""
+    hermes_absolute = hermes_root.absolute()
     try:
-        resolved_base = base.resolve(strict=False)
+        resolved_hermes = hermes_absolute.resolve(strict=False)
+        resolved_external = (
+            external_root.resolve(strict=True) if external_root is not None else None
+        )
     except (OSError, RuntimeError) as exc:
         raise _BackupValidationError("import destination root cannot be resolved") from exc
 
-    current = base
-    for part in parts[:-1]:
-        current = current / part
-        if current.is_symlink():
-            raise _BackupValidationError(
-                "import destination contains an existing parent symlink"
+    destination_keys: set[tuple[str, ...]] = set()
+    for member in members:
+        if member.destination_parts[-1] in _IMPORT_SKIP_NAMES:
+            continue
+        if member.external:
+            if skip_external:
+                continue
+            if resolved_external is None:
+                raise _BackupValidationError("external import policy is missing")
+            base = resolved_external
+            target = base.joinpath(*member.destination_parts)
+            try:
+                target.relative_to(base)
+            except ValueError as exc:
+                raise _BackupValidationError(
+                    "external import destination escapes its root"
+                ) from exc
+            if target == resolved_hermes or resolved_hermes in target.parents:
+                raise _BackupValidationError(
+                    "external import destination overlaps the Hermes import root"
+                )
+        else:
+            target = resolved_hermes.joinpath(*member.destination_parts)
+
+        key = tuple(_filesystem_component_key(part) for part in target.parts)
+        if key in destination_keys:
+            raise _BackupValidationError("import destinations collide at runtime")
+        destination_keys.add(key)
+
+
+def _require_safe_extraction_primitives() -> None:
+    required_flags = ("O_DIRECTORY", "O_NOFOLLOW")
+    required_functions = (os.open, os.mkdir, os.stat, os.unlink, os.rename)
+    if (
+        os.name != "posix"
+        or any(not hasattr(os, name) for name in required_flags)
+        or any(function not in os.supports_dir_fd for function in required_functions)
+        or os.stat not in os.supports_follow_symlinks
+    ):
+        raise _BackupValidationError(
+            "safe descriptor-relative backup extraction is unsupported"
+        )
+
+
+def _directory_open_flags() -> int:
+    return (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+
+def _open_import_root_fd(path: Path, *, create: bool) -> int:
+    """Open an absolute root by walking from `/` without following symlinks."""
+    _require_safe_extraction_primitives()
+    absolute = path.expanduser().absolute()
+    if not absolute.is_absolute():
+        raise _BackupValidationError("import root must be absolute")
+    if any(component in {"", ".", ".."} for component in absolute.parts[1:]):
+        raise _BackupValidationError("import root path is not canonical")
+
+    try:
+        current_fd = os.open(os.sep, _directory_open_flags())
+    except OSError as exc:
+        raise _BackupValidationError("cannot anchor the import root") from exc
+    try:
+        for component in absolute.parts[1:]:
+            try:
+                next_fd = os.open(
+                    component,
+                    _directory_open_flags(),
+                    dir_fd=current_fd,
+                )
+            except FileNotFoundError:
+                if not create:
+                    raise _BackupValidationError(
+                        "import root does not exist"
+                    ) from None
+                try:
+                    os.mkdir(component, mode=0o700, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(
+                    component,
+                    _directory_open_flags(),
+                    dir_fd=current_fd,
+                )
+            os.close(current_fd)
+            current_fd = next_fd
+        if not stat.S_ISDIR(os.fstat(current_fd).st_mode):
+            raise _BackupValidationError("import root is not a directory")
+        return current_fd
+    except _BackupValidationError:
+        os.close(current_fd)
+        raise
+    except OSError as exc:
+        os.close(current_fd)
+        raise _BackupValidationError(
+            "import root contains an unsafe path component"
+        ) from exc
+
+
+def _open_member_parent_fd(
+    root_fd: int,
+    parent_parts: tuple[str, ...],
+    *,
+    create: bool,
+) -> int | None:
+    """Open a member parent below an anchored root, optionally creating it."""
+    current_fd = os.dup(root_fd)
+    try:
+        for component in parent_parts:
+            try:
+                next_fd = os.open(
+                    component,
+                    _directory_open_flags(),
+                    dir_fd=current_fd,
+                )
+            except FileNotFoundError:
+                if not create:
+                    os.close(current_fd)
+                    return None
+                try:
+                    os.mkdir(component, mode=0o700, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(
+                    component,
+                    _directory_open_flags(),
+                    dir_fd=current_fd,
+                )
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except OSError as exc:
+        os.close(current_fd)
+        raise _BackupValidationError(
+            "import destination contains an unsafe parent component"
+        ) from exc
+
+
+def _preflight_import_member(root_fd: int, member: _ImportZipMember) -> None:
+    """Validate all currently-existing parents and target without mutation."""
+    parent_fd = _open_member_parent_fd(
+        root_fd, member.destination_parts[:-1], create=False
+    )
+    if parent_fd is None:
+        return
+    try:
+        try:
+            target_stat = os.stat(
+                member.destination_parts[-1],
+                dir_fd=parent_fd,
+                follow_symlinks=False,
             )
-        if current.exists() and not current.is_dir():
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(target_stat.st_mode):
             raise _BackupValidationError(
-                "import destination parent is not a directory"
+                "import destination target is not a regular file"
+            )
+    finally:
+        os.close(parent_fd)
+
+
+def _stream_zip_member_to_fd(
+    zf: zipfile.ZipFile,
+    member: _ImportZipMember,
+    destination_fd: int,
+) -> None:
+    """Copy one pre-bounded member without an unbounded in-memory read."""
+    total = 0
+    try:
+        with zf.open(member.info) as source:
+            while True:
+                remaining = member.info.file_size - total
+                request_size = min(_IMPORT_STREAM_CHUNK_BYTES, remaining + 1)
+                chunk = source.read(request_size)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if (
+                    total > member.info.file_size
+                    or total > _IMPORT_MAX_MEMBER_BYTES
+                ):
+                    raise _BackupValidationError(
+                        "ZIP member exceeded its validated expanded size"
+                    )
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(destination_fd, view)
+                    if written <= 0:
+                        raise _BackupValidationError(
+                            "backup destination write made no progress"
+                        )
+                    view = view[written:]
+    except _BackupValidationError:
+        raise
+    except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
+        raise _BackupValidationError("ZIP member streaming failed safely") from exc
+    if total != member.info.file_size:
+        raise _BackupValidationError("ZIP member expanded size did not match metadata")
+    os.fsync(destination_fd)
+
+
+def _write_import_member(
+    zf: zipfile.ZipFile,
+    member: _ImportZipMember,
+    root_fd: int,
+    *,
+    secret: bool,
+) -> None:
+    """Stage and atomically replace one regular file below an anchored root."""
+    parent_fd = _open_member_parent_fd(
+        root_fd, member.destination_parts[:-1], create=True
+    )
+    if parent_fd is None:  # pragma: no cover - create=True always opens or raises
+        raise _BackupValidationError("cannot create import destination parent")
+
+    target_name = member.destination_parts[-1]
+    temporary_name: str | None = None
+    temporary_fd: int | None = None
+    try:
+        try:
+            existing_stat = os.stat(
+                target_name, dir_fd=parent_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            existing_stat = None
+        if existing_stat is not None and not stat.S_ISREG(existing_stat.st_mode):
+            raise _BackupValidationError(
+                "import destination target is not a regular file"
             )
 
-    target = base.joinpath(*parts)
-    if target.is_symlink():
-        raise _BackupValidationError("import destination file is a symlink")
-    if target.exists() and not target.is_file():
-        raise _BackupValidationError("import destination file is not regular")
-    try:
-        target.resolve(strict=False).relative_to(resolved_base)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise _BackupValidationError("import destination escapes its root") from exc
-    return target
+        for _attempt in range(16):
+            candidate = f".hermes-import-{secrets.token_hex(8)}.tmp"
+            try:
+                temporary_fd = os.open(
+                    candidate,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_NOFOLLOW
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+            except FileExistsError:
+                continue
+            temporary_name = candidate
+            break
+        if temporary_fd is None or temporary_name is None:
+            raise _BackupValidationError("cannot allocate a safe import staging file")
+        if not stat.S_ISREG(os.fstat(temporary_fd).st_mode):
+            raise _BackupValidationError("import staging target is not regular")
+
+        _stream_zip_member_to_fd(zf, member, temporary_fd)
+        if secret:
+            final_mode = 0o600
+        elif existing_stat is not None:
+            final_mode = stat.S_IMODE(existing_stat.st_mode) & 0o777
+        else:
+            final_mode = 0o644
+        os.fchmod(temporary_fd, final_mode)
+        os.fsync(temporary_fd)
+        staged_stat = os.fstat(temporary_fd)
+
+        try:
+            replacement_stat = os.stat(
+                target_name, dir_fd=parent_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            replacement_stat = None
+        if replacement_stat is not None and not stat.S_ISREG(
+            replacement_stat.st_mode
+        ):
+            raise _BackupValidationError(
+                "import destination target changed to a non-regular file"
+            )
+        os.rename(
+            temporary_name,
+            target_name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
+        temporary_name = None
+
+        verified_fd: int | None = None
+        try:
+            verified_fd = os.open(
+                target_name,
+                os.O_RDONLY
+                | os.O_NOFOLLOW
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=parent_fd,
+            )
+            verified_stat = os.fstat(verified_fd)
+            if (
+                not stat.S_ISREG(verified_stat.st_mode)
+                or verified_stat.st_dev != staged_stat.st_dev
+                or verified_stat.st_ino != staged_stat.st_ino
+            ):
+                raise _BackupValidationError(
+                    "import staging target changed before replacement"
+                )
+        except (OSError, _BackupValidationError) as exc:
+            try:
+                os.unlink(target_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            if isinstance(exc, _BackupValidationError):
+                raise
+            raise _BackupValidationError(
+                "import replacement could not be verified safely"
+            ) from exc
+        finally:
+            if verified_fd is not None:
+                os.close(verified_fd)
+
+        os.fsync(parent_fd)
+        os.close(temporary_fd)
+        temporary_fd = None
+    except _BackupValidationError:
+        raise
+    except OSError as exc:
+        raise _BackupValidationError("backup member write failed safely") from exc
+    finally:
+        if temporary_fd is not None:
+            os.close(temporary_fd)
+        if temporary_name is not None:
+            try:
+                os.unlink(temporary_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
 
 
 def run_import(args) -> None:
@@ -930,17 +1345,27 @@ def run_import(args) -> None:
         prefix = validated.prefix
         members = validated.files
         file_count = len(members)
-        home_dir = Path.home().resolve()
-
-        # Validate every destination before prompting, creating a directory, or
-        # writing a byte. The same validated component tuples are rechecked at
-        # the point of use below; extraction never parses ZIP names again.
+        restore_profile_aliases = (
+            hermes_root.absolute() == _get_platform_default_hermes_home().absolute()
+            and any(
+                not member.external
+                and member.destination_parts[0] == "profiles"
+                and member.destination_parts[-1] not in _IMPORT_SKIP_NAMES
+                for member in members
+            )
+        )
         try:
-            for member in members:
-                if member.destination_parts[-1] in _IMPORT_SKIP_NAMES:
-                    continue
-                base = home_dir if member.external else hermes_root
-                _checked_import_target(base, member.destination_parts)
+            external_root, skipped_external_count = _select_external_import_root(
+                args, hermes_root, members
+            )
+            skip_external = bool(getattr(args, "skip_external", False))
+            _validate_runtime_destination_map(
+                hermes_root,
+                external_root,
+                members,
+                skip_external,
+            )
+            _require_safe_extraction_primitives()
         except _BackupValidationError as exc:
             print(f"Error: {exc}")
             sys.exit(1)
@@ -971,68 +1396,74 @@ def run_import(args) -> None:
 
         # Extract
         print(f"\nImporting {file_count} files ...")
-        hermes_root.mkdir(parents=True, exist_ok=True)
-
-        errors = []
         restored = 0
         restored_external = 0
         skipped_runtime: list[str] = []
         t0 = time.monotonic()
+        hermes_root_fd: int | None = None
+        external_root_fd: int | None = None
+        try:
+            # An explicit external root must be proven descriptor-safe before
+            # the (possibly missing) Hermes root is created, so a symlinked
+            # external parent cannot leave even an empty destination behind.
+            if external_root is not None:
+                external_root_fd = _open_import_root_fd(external_root, create=False)
+            hermes_root_fd = _open_import_root_fd(hermes_root, create=True)
 
-        for member in members:
-            rel = "/".join(member.destination_parts)
+            # All existing parents and targets are checked before the first
+            # file write. Each path is then opened again from its anchored root
+            # descriptor at the point of use to close the check/open race.
+            for member in members:
+                if member.external and skip_external:
+                    continue
+                if member.destination_parts[-1] in _IMPORT_SKIP_NAMES:
+                    continue
+                root_fd = external_root_fd if member.external else hermes_root_fd
+                if root_fd is None:
+                    raise _BackupValidationError("import destination root is missing")
+                _preflight_import_member(root_fd, member)
 
-            # Never overwrite volatile gateway/process runtime state. These are
-            # namespaced to the machine/container the backup was taken on;
-            # clobbering them (especially gateway_state.json) breaks the gateway
-            # reconciler on the target and disconnects hosted instances from the
-            # Nous portal. Matched by basename so both the root profile and
-            # named profiles (profiles/<name>/gateway_state.json) are covered.
-            if member.destination_parts[-1] in _IMPORT_SKIP_NAMES:
-                skipped_runtime.append(rel)
-                continue
+            for member in members:
+                rel = "/".join(member.destination_parts)
+                if member.external and skip_external:
+                    continue
 
-            base = home_dir if member.external else hermes_root
-            try:
-                target = _checked_import_target(base, member.destination_parts)
-            except _BackupValidationError as exc:
-                errors.append(f"  {rel}: {exc}")
-                continue
+                # Never overwrite volatile gateway/process runtime state. These
+                # files refer to the source process namespace, not this host.
+                if member.destination_parts[-1] in _IMPORT_SKIP_NAMES:
+                    skipped_runtime.append(rel)
+                    continue
 
-            if member.external:
-                try:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(member.info) as src, open(target, "wb") as dst:
-                        dst.write(src.read())
-                    # External provider configs commonly hold credentials.
-                    if (
-                        target.suffix in {".json", ".env", ".conf"}
-                        or target.name in _SECRET_FILE_NAMES
-                    ):
-                        try:
-                            os.chmod(target, 0o600)
-                        except OSError:
-                            pass
-                    restored += 1
+                root_fd = external_root_fd if member.external else hermes_root_fd
+                if root_fd is None:
+                    raise _BackupValidationError("import destination root is missing")
+                basename = member.destination_parts[-1]
+                secret = basename in _SECRET_FILE_NAMES
+                if member.external:
+                    secret = secret or Path(basename).suffix in {
+                        ".json",
+                        ".env",
+                        ".conf",
+                    }
+                _write_import_member(
+                    zf,
+                    member,
+                    root_fd,
+                    secret=secret,
+                )
+                restored += 1
+                if member.external:
                     restored_external += 1
-                except (PermissionError, OSError) as exc:
-                    errors.append(f"  {rel}: {exc}")
                 if restored % 500 == 0:
                     print(f"  {restored}/{file_count} files ...")
-                continue
-
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member.info) as src, open(target, "wb") as dst:
-                    dst.write(src.read())
-                if target.name in _SECRET_FILE_NAMES:
-                    os.chmod(target, 0o600)
-                restored += 1
-            except (PermissionError, OSError) as exc:
-                errors.append(f"  {rel}: {exc}")
-
-            if restored % 500 == 0:
-                print(f"  {restored}/{file_count} files ...")
+        except _BackupValidationError as exc:
+            print(f"\nError: {exc}")
+            sys.exit(1)
+        finally:
+            if external_root_fd is not None:
+                os.close(external_root_fd)
+            if hermes_root_fd is not None:
+                os.close(hermes_root_fd)
 
         elapsed = time.monotonic() - t0
 
@@ -1044,15 +1475,14 @@ def run_import(args) -> None:
         if restored_external:
             print(
                 f"\n  Restored {restored_external} memory-provider file(s) to "
-                f"their original location(s) outside {display_hermes_home()}."
+                "the selected external import root."
             )
 
-        if errors:
-            print(f"\n  Warnings ({len(errors)} files skipped):")
-            for e in errors[:10]:
-                print(e)
-            if len(errors) > 10:
-                print(f"  ... and {len(errors) - 10} more")
+        if skipped_external_count:
+            print(
+                f"\n  Skipped {skipped_external_count} file(s) from "
+                "the _external/ namespace by policy."
+            )
 
         if skipped_runtime:
             print(
@@ -1067,7 +1497,7 @@ def run_import(args) -> None:
         # Post-import: restore profile wrapper scripts
         profiles_dir = hermes_root / "profiles"
         restored_profiles = []
-        if profiles_dir.is_dir():
+        if restore_profile_aliases and profiles_dir.is_dir():
             try:
                 from hermes_cli.profiles import (
                     create_wrapper_script, check_alias_collision,
