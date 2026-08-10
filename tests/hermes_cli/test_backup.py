@@ -4,6 +4,8 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import warnings
 import zipfile
 from argparse import Namespace
@@ -660,6 +662,436 @@ class TestImportIsolationAndBounds:
     @staticmethod
     def _snapshot(root: Path):
         return TestImportArchiveValidation._snapshot_tree(root)
+
+    @staticmethod
+    def _snapshot_root(root: Path):
+        """Capture root metadata plus every descendant for no-write checks."""
+        root_stat = root.lstat()
+        return (
+            (
+                stat.S_IMODE(root_stat.st_mode),
+                root_stat.st_uid,
+                root_stat.st_gid,
+                root_stat.st_size,
+                root_stat.st_mtime_ns,
+            ),
+            TestImportArchiveValidation._snapshot_tree(root),
+        )
+
+    @staticmethod
+    def _write_wrapped_external_archive(
+        zip_path: Path,
+        *,
+        collide_only_when_restored: bool = False,
+    ) -> None:
+        """Write a sanitized wrapper plus two external namespace shapes."""
+        with zipfile.ZipFile(
+            zip_path, "w", compression=zipfile.ZIP_DEFLATED
+        ) as zf:
+            zf.writestr("snapshot/config.yaml", "model: safe\n")
+            zf.writestr("snapshot/sessions/current.json", '{"fixture":true}')
+            zf.writestr("_external/provider/state.json", '{"fixture":true}')
+            zf.writestr("sidecar/snapshot/metadata.bin", b"metadata")
+            if collide_only_when_restored:
+                zf.writestr("sidecar/snapshot/A.bin", b"one")
+                zf.writestr("sidecar/snapshot/a.bin", b"two")
+
+    @staticmethod
+    def _run_import_cli(
+        zip_path: Path,
+        hermes_home: Path,
+        operator_home: Path,
+        *extra_args: str,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the real CLI startup/dispatch path in an isolated process."""
+        return TestImportIsolationAndBounds._run_cli(
+            hermes_home,
+            operator_home,
+            "import",
+            str(zip_path),
+            "--force",
+            *extra_args,
+        )
+
+    @staticmethod
+    def _run_cli(
+        hermes_home: Path,
+        operator_home: Path,
+        *args: str,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run one isolated Hermes console-script command."""
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(operator_home),
+                "HERMES_HOME": str(hermes_home),
+                "HERMES_DEV": "1",
+                "HERMES_TUI": "0",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+        )
+        for key in (
+            "HERMES_CONTAINER",
+            "HERMES_MANAGED",
+            "HERMES_S6_SUPERVISED_CHILD",
+            "SUDO_USER",
+        ):
+            env.pop(key, None)
+
+        console_script = Path(sys.executable).with_name("hermes")
+        if console_script.is_file():
+            command = [str(console_script)]
+        else:
+            command = [sys.executable, "-m", "hermes_cli.main"]
+        command.extend(args)
+        return subprocess.run(
+            command,
+            cwd=Path(__file__).resolve().parents[2],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    def test_startup_maintenance_gate_preserves_non_import_behavior(
+        self, tmp_path, monkeypatch
+    ):
+        """Only import bypasses cleanup, bytecode, and recovery maintenance."""
+        hermes_home = tmp_path / "home"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        from hermes_cli import main as cli_main
+
+        calls = []
+        monkeypatch.setattr(
+            cli_main, "_cleanup_quarantined_exes", lambda: calls.append("cleanup")
+        )
+        monkeypatch.setattr(
+            cli_main,
+            "_sweep_stale_bytecode_if_checkout_changed",
+            lambda: calls.append("sweep"),
+        )
+        monkeypatch.setattr(
+            cli_main,
+            "_recover_from_interrupted_install",
+            lambda: calls.append("recovery"),
+        )
+        monkeypatch.setattr(cli_main.sys, "argv", ["hermes", "status"])
+
+        cli_main._run_standard_startup_maintenance(skip_initialization=False)
+        assert calls == ["cleanup", "sweep", "recovery"]
+
+        calls.clear()
+        cli_main._run_standard_startup_maintenance(skip_initialization=True)
+        assert calls == []
+
+    def test_actual_cli_non_import_keeps_standard_home_bootstrap(self, tmp_path):
+        """The import safety gate must not change other command startup."""
+        operator_home = tmp_path / "operator"
+        hermes_home = tmp_path / "command-home"
+        operator_home.mkdir()
+        hermes_home.mkdir()
+        (operator_home / "sentinel.txt").write_text("keep\n")
+        before_operator = self._snapshot_root(operator_home)
+
+        result = self._run_cli(
+            hermes_home,
+            operator_home,
+            "config",
+            "get",
+            "missing.fixture.key",
+        )
+
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert {
+            "SOUL.md",
+            "audio_cache",
+            "cron",
+            "hooks",
+            "image_cache",
+            "logs",
+            "memories",
+            "pairing",
+            "sessions",
+            "skills",
+        }.issubset({path.name for path in hermes_home.iterdir()})
+        assert (hermes_home / "logs" / "agent.log").is_file()
+        assert (hermes_home / "logs" / "errors.log").is_file()
+        assert self._snapshot_root(operator_home) == before_operator
+
+    def test_skip_external_selects_unique_direct_marker_wrapper(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Skipped side namespaces cannot distort home layout or collisions."""
+        zip_path = tmp_path / "archive.zip"
+        self._write_wrapped_external_archive(
+            zip_path, collide_only_when_restored=True
+        )
+        operator_home = tmp_path / "operator"
+        hermes_home = tmp_path / "rehearsal" / "home"
+        operator_home.mkdir()
+        hermes_home.mkdir(parents=True)
+        (operator_home / "sentinel.txt").write_text("keep\n")
+        monkeypatch.setattr(Path, "home", lambda: operator_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        before_operator = self._snapshot_root(operator_home)
+
+        from hermes_cli.backup import run_import
+
+        run_import(
+            Namespace(
+                zipfile=str(zip_path),
+                force=True,
+                skip_external=True,
+                external_root=None,
+            )
+        )
+
+        assert (hermes_home / "config.yaml").read_text() == "model: safe\n"
+        assert (hermes_home / "sessions" / "current.json").exists()
+        assert not (hermes_home / "snapshot").exists()
+        assert not (hermes_home / "_external").exists()
+        assert not (hermes_home / "sidecar").exists()
+        assert self._snapshot_root(operator_home) == before_operator
+        output = capsys.readouterr().out
+        assert "provider/state.json" not in output
+        assert "metadata.bin" not in output
+
+    def test_wrapped_external_archive_without_policy_fails_before_writes(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """A non-default target must select an external restore policy."""
+        zip_path = tmp_path / "archive.zip"
+        self._write_wrapped_external_archive(zip_path)
+        operator_home = tmp_path / "operator"
+        hermes_home = tmp_path / "rehearsal" / "home"
+        operator_home.mkdir()
+        hermes_home.mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", lambda: operator_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        before_home = self._snapshot_root(hermes_home)
+        before_operator = self._snapshot_root(operator_home)
+
+        from hermes_cli.backup import run_import
+
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(Namespace(zipfile=str(zip_path), force=True))
+
+        assert exc_info.value.code == 1
+        assert "--skip-external or --external-root" in capsys.readouterr().out
+        assert self._snapshot_root(hermes_home) == before_home
+        assert self._snapshot_root(operator_home) == before_operator
+
+    def test_wrapped_external_archive_uses_explicit_contained_root(
+        self, tmp_path, monkeypatch
+    ):
+        """Explicit policy restores both external namespace shapes safely."""
+        zip_path = tmp_path / "archive.zip"
+        self._write_wrapped_external_archive(zip_path)
+        operator_home = tmp_path / "operator"
+        rehearsal_root = tmp_path / "rehearsal"
+        hermes_home = rehearsal_root / "home"
+        external_root = rehearsal_root / "external"
+        operator_home.mkdir()
+        hermes_home.mkdir(parents=True)
+        external_root.mkdir()
+        (operator_home / "sentinel.txt").write_text("keep\n")
+        monkeypatch.setattr(Path, "home", lambda: operator_home)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        before_operator = self._snapshot_root(operator_home)
+
+        from hermes_cli.backup import run_import
+
+        run_import(
+            Namespace(
+                zipfile=str(zip_path),
+                force=True,
+                skip_external=False,
+                external_root=str(external_root),
+            )
+        )
+
+        assert (hermes_home / "config.yaml").read_text() == "model: safe\n"
+        assert (external_root / "provider" / "state.json").exists()
+        assert (
+            external_root / "sidecar" / "snapshot" / "metadata.bin"
+        ).exists()
+        assert self._snapshot_root(operator_home) == before_operator
+
+    @pytest.mark.parametrize(
+        "members",
+        [
+            [
+                ("one/config.yaml", "model: one\n", None),
+                ("two/state.db", b"SQLite format 3\0", None),
+            ],
+            [("wrapper/nested/config.yaml", "model: nested\n", None)],
+        ],
+        ids=["mixed-direct-markers", "nested-marker"],
+    )
+    def test_actual_cli_invalid_layout_leaves_empty_target_and_operator_unchanged(
+        self, tmp_path, members
+    ):
+        """CLI bootstrap must not write before immutable import preflight."""
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(zip_path, members)
+        operator_home = tmp_path / "operator"
+        hermes_home = tmp_path / "rehearsal" / "home"
+        operator_home.mkdir()
+        hermes_home.mkdir(parents=True)
+        (operator_home / "sentinel.txt").write_text("keep\n")
+        assert hermes_home.resolve() == hermes_home
+        assert list(hermes_home.iterdir()) == []
+        before_home = self._snapshot_root(hermes_home)
+        before_operator = self._snapshot_root(operator_home)
+
+        result = self._run_import_cli(
+            zip_path,
+            hermes_home,
+            operator_home,
+            "--skip-external",
+        )
+
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert self._snapshot_root(hermes_home) == before_home
+        assert self._snapshot_root(operator_home) == before_operator
+
+    def test_actual_cli_skip_external_restores_only_selected_home_layout(
+        self, tmp_path
+    ):
+        """The safe CLI path starts writing only after full archive preflight."""
+        zip_path = tmp_path / "archive.zip"
+        self._write_wrapped_external_archive(zip_path)
+        operator_home = tmp_path / "operator"
+        hermes_home = tmp_path / "rehearsal" / "home"
+        operator_home.mkdir()
+        hermes_home.mkdir(parents=True)
+        (operator_home / "sentinel.txt").write_text("keep\n")
+        assert hermes_home.resolve() == hermes_home
+        assert list(hermes_home.iterdir()) == []
+        before_operator = self._snapshot_root(operator_home)
+
+        result = self._run_import_cli(
+            zip_path,
+            hermes_home,
+            operator_home,
+            "--skip-external",
+        )
+
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert sorted(path.name for path in hermes_home.iterdir()) == [
+            "config.yaml",
+            "sessions",
+        ]
+        assert (hermes_home / "config.yaml").read_text() == "model: safe\n"
+        assert self._snapshot_root(operator_home) == before_operator
+
+    @pytest.mark.parametrize(
+        ("member_name", "file_type"),
+        [
+            ("sidecar/../escape", None),
+            ("sidecar/link", stat.S_IFLNK),
+        ],
+        ids=["non-canonical-path", "symlink"],
+    )
+    def test_skip_external_still_rejects_unsafe_side_namespace_member(
+        self, tmp_path, monkeypatch, member_name, file_type
+    ):
+        """Skipping a namespace never bypasses canonical syntax or type checks."""
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path,
+            [
+                ("snapshot/config.yaml", "model: safe\n", None),
+                (member_name, "unsafe", file_type),
+            ],
+        )
+        hermes_home = tmp_path / "rehearsal" / "home"
+        hermes_home.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "operator")
+        before_home = self._snapshot_root(hermes_home)
+
+        from hermes_cli.backup import run_import
+
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(
+                Namespace(
+                    zipfile=str(zip_path),
+                    force=True,
+                    skip_external=True,
+                    external_root=None,
+                )
+            )
+
+        assert exc_info.value.code == 1
+        assert self._snapshot_root(hermes_home) == before_home
+
+    def test_skip_external_still_applies_side_namespace_resource_limits(
+        self, tmp_path, monkeypatch
+    ):
+        """Skipped side data remains subject to expanded-size bounds."""
+        zip_path = tmp_path / "archive.zip"
+        TestImportArchiveValidation._write_members(
+            zip_path,
+            [
+                ("snapshot/config.yaml", "x", None),
+                ("sidecar/large.bin", b"12345", None),
+            ],
+        )
+        hermes_home = tmp_path / "rehearsal" / "home"
+        hermes_home.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "operator")
+        before_home = self._snapshot_root(hermes_home)
+
+        import hermes_cli.backup as backup_mod
+
+        monkeypatch.setattr(backup_mod, "_IMPORT_MAX_MEMBER_BYTES", 4)
+        with pytest.raises(SystemExit) as exc_info:
+            backup_mod.run_import(
+                Namespace(
+                    zipfile=str(zip_path),
+                    force=True,
+                    skip_external=True,
+                    external_root=None,
+                )
+            )
+
+        assert exc_info.value.code == 1
+        assert self._snapshot_root(hermes_home) == before_home
+
+    def test_skip_external_still_preflights_side_namespace_crc(
+        self, tmp_path, monkeypatch
+    ):
+        """Skipped side payloads are fully streamed before destination writes."""
+        zip_path = tmp_path / "archive.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("snapshot/config.yaml", "model: safe\n")
+            zf.writestr("sidecar/payload.bin", b"integrity")
+        self._corrupt_stored_member_payload(zip_path, "sidecar/payload.bin")
+        hermes_home = tmp_path / "rehearsal" / "home"
+        hermes_home.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "operator")
+        before_home = self._snapshot_root(hermes_home)
+
+        from hermes_cli.backup import run_import
+
+        with pytest.raises(SystemExit) as exc_info:
+            run_import(
+                Namespace(
+                    zipfile=str(zip_path),
+                    force=True,
+                    skip_external=True,
+                    external_root=None,
+                )
+            )
+
+        assert exc_info.value.code == 1
+        assert self._snapshot_root(hermes_home) == before_home
 
     @staticmethod
     def _corrupt_stored_member_payload(zip_path: Path, member_name: str) -> None:

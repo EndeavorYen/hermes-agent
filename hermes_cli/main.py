@@ -689,12 +689,20 @@ def _apply_profile_override() -> None:
 
 _apply_profile_override()
 
+# Backup import must validate the complete archive before anything creates or
+# modifies the selected HERMES_HOME.  Profile flags have already been removed,
+# so the first remaining argument is the top-level subcommand for the normal
+# ``hermes import ...`` invocation.  Keep every other command on the existing
+# startup path.
+_IMPORT_NO_INIT = sys.argv[1:2] == ["import"]
+
 # Load .env from ~/.hermes/.env first, then project root as dev fallback.
 # User-managed env files should override stale shell exports on restart.
 from hermes_cli.config import get_hermes_home
 from hermes_cli.env_loader import load_hermes_dotenv
 
-load_hermes_dotenv(project_env=PROJECT_ROOT / ".env")
+if not _IMPORT_NO_INIT:
+    load_hermes_dotenv(project_env=PROJECT_ROOT / ".env")
 
 # Bridge security.redact_secrets from config.yaml → HERMES_REDACT_SECRETS env
 # var BEFORE hermes_logging imports agent.redact (which snapshots the flag at
@@ -706,57 +714,59 @@ load_hermes_dotenv(project_env=PROJECT_ROOT / ".env")
 # separate config.yaml reads (saves ~17ms on every CLI startup — the second
 # `load_config()` was doing a full deep-merge for one boolean lookup).
 _FORCE_IPV4_EARLY = False
-try:
-    # Reuse read_raw_config()'s (mtime, size)-keyed cache instead of a bespoke
-    # yaml.load — the SAME parse then serves hermes_logging's
-    # _read_logging_config and any later raw reads in this process, collapsing
-    # 3-4 config.yaml parses per invocation into one.
-    from hermes_cli.config import read_raw_config as _read_raw_early
+if not _IMPORT_NO_INIT:
+    try:
+        # Reuse read_raw_config()'s (mtime, size)-keyed cache instead of a bespoke
+        # yaml.load — the SAME parse then serves hermes_logging's
+        # _read_logging_config and any later raw reads in this process, collapsing
+        # 3-4 config.yaml parses per invocation into one.
+        from hermes_cli.config import read_raw_config as _read_raw_early
 
-    _cfg_path = get_hermes_home() / "config.yaml"
-    if _cfg_path.exists():
-        _early_cfg_raw = _read_raw_early() or {}
-        # Managed scope: overlay administrator-pinned values so a managed
-        # security.redact_secrets / network.force_ipv4 wins here too. This early
-        # bridge reads config.yaml directly (before load_config is usable), so
-        # without the overlay a managed redact_secrets toggle would be ignored.
-        # Fail-open via the shared helper.
-        try:
-            from hermes_cli import managed_scope
-            _early_cfg_raw = managed_scope.apply_managed_overlay(_early_cfg_raw)
-        except Exception:
-            pass
-        if "HERMES_REDACT_SECRETS" not in os.environ:
-            _early_sec_cfg = _early_cfg_raw.get("security", {})
-            if isinstance(_early_sec_cfg, dict):
-                _early_redact = _early_sec_cfg.get("redact_secrets")
-                if _early_redact is not None:
-                    os.environ["HERMES_REDACT_SECRETS"] = str(_early_redact).lower()
-        _early_net_cfg = _early_cfg_raw.get("network", {})
-        if isinstance(_early_net_cfg, dict) and _early_net_cfg.get("force_ipv4"):
-            _FORCE_IPV4_EARLY = True
-        del _early_cfg_raw
-    del _cfg_path
-except Exception:
-    pass  # best-effort — redaction stays at default (enabled) on config errors
+        _cfg_path = get_hermes_home() / "config.yaml"
+        if _cfg_path.exists():
+            _early_cfg_raw = _read_raw_early() or {}
+            # Managed scope: overlay administrator-pinned values so a managed
+            # security.redact_secrets / network.force_ipv4 wins here too. This early
+            # bridge reads config.yaml directly (before load_config is usable), so
+            # without the overlay a managed redact_secrets toggle would be ignored.
+            # Fail-open via the shared helper.
+            try:
+                from hermes_cli import managed_scope
+                _early_cfg_raw = managed_scope.apply_managed_overlay(_early_cfg_raw)
+            except Exception:
+                pass
+            if "HERMES_REDACT_SECRETS" not in os.environ:
+                _early_sec_cfg = _early_cfg_raw.get("security", {})
+                if isinstance(_early_sec_cfg, dict):
+                    _early_redact = _early_sec_cfg.get("redact_secrets")
+                    if _early_redact is not None:
+                        os.environ["HERMES_REDACT_SECRETS"] = str(_early_redact).lower()
+            _early_net_cfg = _early_cfg_raw.get("network", {})
+            if isinstance(_early_net_cfg, dict) and _early_net_cfg.get("force_ipv4"):
+                _FORCE_IPV4_EARLY = True
+            del _early_cfg_raw
+        del _cfg_path
+    except Exception:
+        pass  # best-effort — redaction stays at default (enabled) on config errors
 
 # Initialize centralized file logging early — all `hermes` subcommands
 # (chat, setup, gateway, config, etc.) write to agent.log + errors.log.
 # Dashboard entrypoints bootstrap with GUI mode so gui.log is always present
 # during GUI testing, including pre-dispatch startup failures.
-try:
-    from hermes_logging import setup_logging as _setup_logging
+if not _IMPORT_NO_INIT:
+    try:
+        from hermes_logging import setup_logging as _setup_logging
 
-    _setup_logging(
-        mode=(
-            "gui"
-            if next((arg for arg in sys.argv[1:] if not arg.startswith("-")), "")
-            in {"dashboard", "serve", "gui", "desktop"}
-            else "cli"
+        _setup_logging(
+            mode=(
+                "gui"
+                if next((arg for arg in sys.argv[1:] if not arg.startswith("-")), "")
+                in {"dashboard", "serve", "gui", "desktop"}
+                else "cli"
+            )
         )
-    )
-except Exception:
-    pass  # best-effort — don't crash the CLI if logging setup fails
+    except Exception:
+        pass  # best-effort — don't crash the CLI if logging setup fails
 
 # Apply IPv4 preference early, before any HTTP clients are created.
 # We already determined whether to force IPv4 from the raw yaml read above —
@@ -11148,18 +11158,10 @@ def cmd_claw(args):
     claw_command(args)
 
 
-def main():
-    """Main entry point for hermes CLI."""
-    # Cosmetic: make the process show up as 'hermes' instead of 'python3.11'
-    # in ps/top/htop.  Non-fatal — just a nicer UX.
-    _set_process_title()
-
-    # Force UTF-8 stdio on Windows before anything prints.  No-op elsewhere.
-    try:
-        from hermes_cli.stdio import configure_windows_stdio
-        configure_windows_stdio()
-    except Exception:
-        pass
+def _run_standard_startup_maintenance(*, skip_initialization: bool) -> None:
+    """Run startup maintenance unless archive import needs a pristine target."""
+    if skip_initialization:
+        return
 
     # Sweep stale ``hermes.exe.old.*`` quarantine files left by previous
     # ``hermes update`` runs on Windows. Silent no-op on non-Windows or when
@@ -11190,6 +11192,22 @@ def main():
             _recover_from_interrupted_install()
     except Exception:
         pass
+
+
+def main():
+    """Main entry point for hermes CLI."""
+    # Cosmetic: make the process show up as 'hermes' instead of 'python3.11'
+    # in ps/top/htop.  Non-fatal — just a nicer UX.
+    _set_process_title()
+
+    # Force UTF-8 stdio on Windows before anything prints.  No-op elsewhere.
+    try:
+        from hermes_cli.stdio import configure_windows_stdio
+        configure_windows_stdio()
+    except Exception:
+        pass
+
+    _run_standard_startup_maintenance(skip_initialization=_IMPORT_NO_INIT)
 
     if _try_termux_fast_tui_launch():
         return

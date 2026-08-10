@@ -891,7 +891,11 @@ def _filesystem_component_key(component: str) -> str:
     return unicodedata.normalize("NFC", component.casefold())
 
 
-def _validated_backup_zip(zf: zipfile.ZipFile) -> _ValidatedBackupZip:
+def _validated_backup_zip(
+    zf: zipfile.ZipFile,
+    *,
+    skip_external: bool = False,
+) -> _ValidatedBackupZip:
     """Build the sole canonical archive-to-destination map used by import."""
     infos = zf.infolist()
     if not infos:
@@ -940,25 +944,28 @@ def _validated_backup_zip(zf: zipfile.ZipFile) -> _ValidatedBackupZip:
     if has_root_marker:
         prefix_parts = ()
     else:
-        first_parts = {member.parts[0] for member in regular_files}
-        if len(first_parts) != 1:
+        # A wrapped Hermes home is identified by its unique top-level
+        # directory containing a direct regular marker. Other top-level
+        # namespaces can hold portable side data or archive metadata. They
+        # are external-by-placement rather than evidence against the wrapped
+        # home layout, and are governed by the same explicit external policy.
+        # The reserved root _external/ namespace is never a home candidate.
+        wrapper_candidates = {
+            member.parts[0]
+            for member in regular_files
+            if len(member.parts) == 2
+            and member.parts[0] != "_external"
+            and member.parts[1] in _BACKUP_MARKERS
+        }
+        if len(wrapper_candidates) > 1:
             raise _BackupValidationError(
                 "zip does not contain one supported Hermes backup layout"
             )
-        wrapper = next(iter(first_parts))
-        if not any(
-            len(member.parts) == 2
-            and member.parts[0] == wrapper
-            and member.parts[1] in _BACKUP_MARKERS
-            for member in regular_files
-        ):
+        if not wrapper_candidates:
             raise _BackupValidationError(
                 "zip does not contain a direct regular Hermes marker"
             )
-        if any(member.parts[0] != wrapper for member in members):
-            raise _BackupValidationError(
-                "zip wrapper contains unrelated top-level members"
-            )
+        wrapper = next(iter(wrapper_candidates))
         prefix_parts = (wrapper,)
 
     files: list[_ImportZipMember] = []
@@ -966,20 +973,48 @@ def _validated_backup_zip(zf: zipfile.ZipFile) -> _ValidatedBackupZip:
         tuple[bool, tuple[str, ...]], tuple[tuple[str, ...], str]
     ] = {}
     for member in members:
-        relative_parts = member.parts[len(prefix_parts):]
-        if not relative_parts:
-            if member.is_directory:
-                continue
-            raise _BackupValidationError("archive wrapper contains an empty file path")
+        outside_wrapper = bool(prefix_parts) and member.parts[:1] != prefix_parts
+        if outside_wrapper:
+            external = True
+            destination_parts = (
+                member.parts[1:]
+                if member.parts[0] == "_external"
+                else member.parts
+            )
+        else:
+            relative_parts = member.parts[len(prefix_parts):]
+            if not relative_parts:
+                if member.is_directory:
+                    continue
+                raise _BackupValidationError(
+                    "archive wrapper contains an empty file path"
+                )
 
-        external = relative_parts[0] == "_external" and (
-            member.is_directory or len(relative_parts) > 1
-        )
-        destination_parts = relative_parts[1:] if external else relative_parts
+            external = relative_parts[0] == "_external" and (
+                member.is_directory or len(relative_parts) > 1
+            )
+            destination_parts = (
+                relative_parts[1:] if external else relative_parts
+            )
+
+        # A bare external namespace directory carries no file destination.
+        # It was still canonicalized and resource-checked above.
         if not destination_parts:
             if member.is_directory:
                 continue
             raise _BackupValidationError("archive contains an empty destination path")
+
+        # Skipped external members are never opened or written, so their
+        # destination spellings cannot collide with one another or the home
+        # tree. Raw-name uniqueness, canonical syntax, Unix type, compression,
+        # size, and complete stream integrity are still validated for all of
+        # them before any destination is opened.
+        if skip_external and external:
+            if not member.is_directory:
+                files.append(
+                    _ImportZipMember(member.info, destination_parts, external)
+                )
+            continue
 
         for depth in range(1, len(destination_parts) + 1):
             spelling = destination_parts[:depth]
@@ -1479,7 +1514,10 @@ def run_import(args) -> None:
             sys.exit(1)
 
         try:
-            validated = _validated_backup_zip(zf)
+            validated = _validated_backup_zip(
+                zf,
+                skip_external=bool(getattr(args, "skip_external", False)),
+            )
         except _BackupValidationError as exc:
             print(f"Error: {exc}")
             sys.exit(1)
